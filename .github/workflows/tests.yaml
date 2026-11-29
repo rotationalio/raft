@@ -1,0 +1,64 @@
+name: CI Tests
+on:
+  push:
+    branches:
+      - main
+      - "v*"
+    tags:
+      - "v*"
+  pull_request:
+
+permissions: read-all
+
+# Cancel earlier runs of this workflow on the same PR when a new commit is pushed.
+# Pushes to main/v*/tags keep all runs (cancel-in-progress only fires for pull_request events).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go-lint:
+    name: Go Lint
+    runs-on: ubuntu-latest
+    steps:
+      # Checkout before setup-go: its built-in cache is keyed on go.mod.
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.x
+
+      - name: Install Staticcheck
+        run: go install honnef.co/go/tools/cmd/staticcheck@latest
+
+      - name: Lint Go Code
+        run: staticcheck ./...
+
+  go-test:
+    name: Go Test
+    runs-on: ubuntu-latest
+    env:
+      GOPATH: ${{ github.workspace }}/go
+      GOBIN: ${{ github.workspace }}/go/bin
+      GOTEST_GITHUB_ACTIONS: 1
+    defaults:
+      run:
+        working-directory: ${{ env.GOPATH }}/src/go.rtnl.ai/raft
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          path: ${{ env.GOPATH }}/src/go.rtnl.ai/raft
+
+      # setup-go caches the module and build caches, keyed on go.mod. It must run after
+      # checkout, and go.mod is not at the workspace root in this job.
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 1.27.x
+          cache-dependency-path: ${{ env.GOPATH }}/src/go.rtnl.ai/raft/go.mod
+
+      - name: Run Unit Tests
+        run: go test -v -coverprofile=coverage.txt -covermode=atomic --race ./...

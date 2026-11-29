@@ -1,2 +1,7 @@
-# raft
-Raft consensus algorithm for embedding distributed logs into an application.
+# Raft
+
+This library implements the [Raft](https://raft.github.io/) consensus algorithm for embedding distributed logs into an application. Raft is a protocol that allows a cluster of replicas to maintain a consistent state via a distributed log and leader-oriented consensus. For more information, please read [_In Search of an Understandable Consensus Algorithm_] (https://raft.github.io/raft.pdfby Diego Ongaro and John Ousterhout.
+
+This library is meant to provide a flexible implementation of the Raft algorithm without being as minimalistic as the reference implementation in [github.com/etcd-io/raft](https://github.com/etcd-io/raft). While this library does provide support for bringing your own implementation for network and disk IO, it also provides a ready-to-go production implementation of the storage and messaging interfaces.
+
+To simplify local concurrency, the implementation of the state machine serializes all events into a single order through a channel we refer to as "one big pipe". Events can be local timer updates, messages from peers, or operations performed by the user. Events are aggregated to deduplicate operations and to minimize network IO, increasing the performance of the algorithm which can be bottlenecked through the leader.

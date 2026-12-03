@@ -396,7 +396,7 @@ func SetUUIDEncoding() {
 	SetStringEncoding(UUIDStrEncoder, UUIDStrDecoder)
 }
 
-// Encodes the PID as a ULID, e.g. 01ARZ3NDEKTSV4RRFFQ69G5FAV.
+// Encodes the PID as a ULID
 func ULIDStrEncoder(pid PID) string {
 	return ulid.ULID(pid).String()
 }

@@ -1066,32 +1066,32 @@ func TestEntryUnmarshalBinary(t *testing.T) {
 		{
 			name:    "truncated term varint",
 			data:    []byte{0x00, 0x80},
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "truncated index varint",
 			data:    []byte{0x00, 0x01, 0x80},
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "truncated data length varint",
 			data:    []byte{0x00, 0x01, 0x02, 0xff},
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "term overflows uint64",
 			data:    wire([]byte{0x00}, overflowVarint, []byte{0x02, 0x00}),
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "index overflows uint64",
 			data:    wire([]byte{0x00, 0x01}, overflowVarint, []byte{0x00}),
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "varint longer than max length",
 			data:    wire([]byte{0x00}, bytes.Repeat([]byte{0x80}, 11), []byte{0x01, 0x02, 0x00}),
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "data shorter than declared length",
@@ -1328,25 +1328,25 @@ func TestEntryReadFrom(t *testing.T) {
 			name:    "term overflows uint64",
 			data:    wire([]byte{0x00}, overflowVarint, []byte{0x02, 0x00}),
 			wantN:   11,
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "index overflows uint64",
 			data:    wire([]byte{0x00, 0x01}, overflowVarint, []byte{0x00}),
 			wantN:   12,
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "data length overflows uint64",
 			data:    wire([]byte{0x00, 0x01, 0x02}, overflowVarint, []byte("abc")),
 			wantN:   13,
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "varint longer than max length",
 			data:    wire([]byte{0x00}, bytes.Repeat([]byte{0x80}, 11), []byte{0x01, 0x02, 0x00}),
 			wantN:   11,
-			wantErr: ErrParseVarint,
+			wantErr: ErrParseHeader,
 		},
 		{
 			name:    "data shorter than declared length",
@@ -1482,10 +1482,10 @@ func TestEntryReadFromSequence(t *testing.T) {
 		{Type: EntryConfiguration, Term: 1, Index: 4},
 		{Term: 300, Index: 16384, Data: bytes.Repeat([]byte{0xab}, 200)},
 		{Term: math.MaxUint64, Index: math.MaxUint64, Data: []byte{0xff}},
-		{Term: 2, Index: 3, Data: pattern(entryReadChunk - 1)},
-		{Term: 2, Index: 4, Data: pattern(entryReadChunk)},
-		{Type: EntryConfiguration, Term: 2, Index: 5, Data: pattern(entryReadChunk + 1)},
-		{Term: 2, Index: 6, Data: pattern(3*entryReadChunk + 5)},
+		{Term: 2, Index: 3, Data: pattern(readChunk - 1)},
+		{Term: 2, Index: 4, Data: pattern(readChunk)},
+		{Type: EntryConfiguration, Term: 2, Index: 5, Data: pattern(readChunk + 1)},
+		{Term: 2, Index: 6, Data: pattern(3*readChunk + 5)},
 		{Term: 3, Index: 7, Data: []byte("last")},
 	}
 

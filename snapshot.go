@@ -13,17 +13,14 @@ import (
 
 const (
 	snapshotBaseSize = 16 + (binary.MaxVarintLen64 * 4)
-
-	// The most data that ReadFrom allocates before any of it has been received.
-	snapshotReadChunk = 1 << 20
 )
 
 type Snapshot struct {
-	Term    uint64    // Term of the last entry in the snapshot (last committed entry before the snapshot)
-	Index   uint64    // Index of the last entry in the snapshot (last committed entry before the snapshot)
-	Leader  pid.PID   // Leader ID of the node that created the snapshot
-	Created time.Time // Timestamp when the snapshot was created
-	Data    []byte    // Snapshot data (should be the state machines total state)
+	Term    uint64    `json:"term"`    // Term of the last entry in the snapshot (last committed entry before the snapshot)
+	Index   uint64    `json:"index"`   // Index of the last entry in the snapshot (last committed entry before the snapshot)
+	Leader  pid.PID   `json:"leader"`  // Leader ID of the node that created the snapshot
+	Created time.Time `json:"created"` // Timestamp when the snapshot was created
+	Data    []byte    `json:"data"`    // Snapshot data (should be the state machines total state)
 }
 
 func (s Snapshot) String() string {
@@ -160,7 +157,7 @@ func (s *Snapshot) UnmarshalBinary(data []byte) error {
 
 		header[i], l = binary.Uvarint(data[j:k])
 		if l <= 0 {
-			return ErrParseVarint
+			return ErrParseHeader
 		}
 
 		j += l
@@ -210,7 +207,7 @@ func (s *Snapshot) ReadFrom(r io.Reader) (n int64, err error) {
 
 			// Uvarint reports a full buffer of continuation bytes as incomplete.
 			if l < 0 || end == len(buf) {
-				return n, ErrParseVarint
+				return n, ErrParseHeader
 			}
 
 			// This varint needs at least one more byte, as does every varint after
@@ -232,7 +229,7 @@ func (s *Snapshot) ReadFrom(r io.Reader) (n int64, err error) {
 	// The data length is untrusted and cannot be checked against a stream, so the
 	// allocation grows as the data is received instead of being made up front.
 	length := header[3]
-	data := make([]byte, min(length, snapshotReadChunk))
+	data := make([]byte, min(length, readChunk))
 
 	for off := 0; ; {
 		m, err = io.ReadFull(r, data[off:])

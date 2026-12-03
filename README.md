@@ -17,3 +17,17 @@ The data format is generally the same across all structs and data is represented
 3. Variable length Metadata
 
 The header order is designed to maximize the ease of coding marshal and unmarshal functions, and is not necessarily the same order represented in the struct.
+
+## Terminology
+
+- **Node**: A raft instance that has an underlying `Network` to send and receive messages and `Storage` to maintain the distributed log. The node implements the raft algorithm.
+- **Peer**: A specific type of Node that votes in quorum decisions.
+- **Replica**: A specific type of Node that receives log entries without voting.
+
+
+### Peers vs Replicas
+
+While a peer participates in leader elections and counts towards commit quorums, a replica is a non-voting node that receives log entries without affecting consensus or availability in the cluster. Replicas solve two main operational challenges:
+
+1. **Safe Scaling (Catch Up)**: When a new node is added to a cluster, its log is empty; if it joins immediately as a peer it can stall commits or cause timeouts as the new node catches up on all of the historical data. Joining as a replica allows it to replicate the log safely in the background before being promoted to a peer.
+2. **Read Scaling and Geo-Replication**: Replicas can satisfy read-heavy workloads or replicate data across high latency network connections without increasing the consensus quorum size, avoiding higher commit (write) latencies.

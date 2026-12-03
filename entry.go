@@ -10,9 +10,6 @@ import (
 
 const (
 	entryBaseSize = 1 + (binary.MaxVarintLen64 * 3)
-
-	// The most data that ReadFrom allocates before any of it has been received.
-	entryReadChunk = 1 << 20
 )
 
 type EntryType uint8
@@ -29,10 +26,10 @@ func (t EntryType) valid() bool {
 }
 
 type Entry struct {
-	Type  EntryType
-	Term  uint64
-	Index uint64
-	Data  []byte
+	Type  EntryType `json:"type"`  // Entry can either be normal - e.g. a command for the state machine - or a quorum configuration change.
+	Term  uint64    `json:"term"`  // Term of the leader that created this entry.
+	Index uint64    `json:"index"` // Index of this entry in the log.
+	Data  []byte    `json:"data"`  // Data of the entry.
 }
 
 func (e Entry) String() string {
@@ -179,7 +176,7 @@ func (e *Entry) UnmarshalBinary(data []byte) error {
 		k = min(j+binary.MaxVarintLen64, len(data))
 		header[i], l = binary.Uvarint(data[j:k])
 		if l <= 0 {
-			return ErrParseVarint
+			return ErrParseHeader
 		}
 
 		j += l
@@ -237,7 +234,7 @@ func (e *Entry) ReadFrom(r io.Reader) (n int64, err error) {
 
 			// Uvarint reports a full buffer of continuation bytes as incomplete.
 			if l < 0 || end == len(buf) {
-				return n, ErrParseVarint
+				return n, ErrParseHeader
 			}
 
 			// This varint needs at least one more byte, as does every varint after
@@ -259,7 +256,7 @@ func (e *Entry) ReadFrom(r io.Reader) (n int64, err error) {
 	// The data length is untrusted and cannot be checked against a stream, so the
 	// allocation grows as the data is received instead of being made up front.
 	length := header[2]
-	data := make([]byte, min(length, entryReadChunk))
+	data := make([]byte, min(length, readChunk))
 
 	for off := 0; ; {
 		m, err = io.ReadFull(r, data[off:])

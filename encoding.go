@@ -6,6 +6,10 @@ import (
 	"time"
 )
 
+const (
+	readChunk = 1 << 20
+)
+
 func grow(b []byte, n int) (buf []byte, err error) {
 	var ok bool
 	if buf, ok = tryGrowByReslice(b, n); ok {

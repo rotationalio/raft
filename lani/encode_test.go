@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -492,6 +493,72 @@ func TestEncodePID(t *testing.T) {
 	})
 }
 
+// A PID slice is the uvarint of the number of PIDs and then the 16 bytes of each
+// PID in the order of the slice: a PID has no length of its own, and the PIDs are
+// not sorted or deduplicated. A nil and an empty slice are both a count of zero.
+func TestEncodePIDSlice(t *testing.T) {
+	var (
+		seqPID = pid.PID{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}
+		maxPID = pid.PID{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+
+		// A PID of a number has it in its first 8 bytes and zeros in its last 8.
+		numPID  = pid.PID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+		numWant = wire([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, make([]byte, 8))
+	)
+
+	enc := func(pids []pid.PID) func(*Encoder) (int, error) {
+		return func(e *Encoder) (int, error) { return e.EncodePIDSlice(pids) }
+	}
+
+	// 130 PIDs requires a two byte count; every byte of PID i is i.
+	many := make([]pid.PID, 130)
+	manyWant := []byte{0x82, 0x01}
+	for i := range many {
+		many[i] = pid.PID(fill(byte(i), 16))
+		manyWant = append(manyWant, fill(byte(i), 16)...)
+	}
+
+	runEncodeTests(t, []encodeTest{
+		{name: "nil", encode: enc(nil), want: []byte{0x00}},
+		{name: "empty", encode: enc([]pid.PID{}), want: []byte{0x00}},
+		{name: "one pid", encode: enc([]pid.PID{seqPID}), want: wire([]byte{0x01}, seq(16))},
+		// The zero PID is 16 bytes of the slice: it is not left out of it.
+		{name: "one zero pid", encode: enc([]pid.PID{{}}), want: wire([]byte{0x01}, make([]byte, 16))},
+		{name: "none", encode: enc([]pid.PID{pid.None}), want: wire([]byte{0x01}, make([]byte, 16))},
+		{name: "number", encode: enc([]pid.PID{numPID}), want: wire([]byte{0x01}, numWant)},
+		{
+			name:   "pids in the order of the slice",
+			encode: enc([]pid.PID{maxPID, seqPID, numPID}),
+			want:   wire([]byte{0x03}, fill(0xff, 16), seq(16), numWant),
+		},
+		{
+			name:   "zero pid between pids",
+			encode: enc([]pid.PID{seqPID, {}, maxPID}),
+			want:   wire([]byte{0x03}, seq(16), make([]byte, 16), fill(0xff, 16)),
+		},
+		{
+			name:   "repeated pid",
+			encode: enc([]pid.PID{seqPID, seqPID}),
+			want:   wire([]byte{0x02}, seq(16), seq(16)),
+		},
+		{name: "two byte count", encode: enc(many), want: manyWant},
+	})
+
+	// The slice belongs to the caller: it is read but not written to.
+	t.Run("slice is not modified", func(t *testing.T) {
+		pids := []pid.PID{maxPID, seqPID, numPID}
+
+		e := &Encoder{}
+		if _, err := e.EncodePIDSlice(pids); err != nil {
+			t.Fatalf("could not encode pid slice: %v", err)
+		}
+
+		if want := []pid.PID{maxPID, seqPID, numPID}; !slices.Equal(pids, want) {
+			t.Errorf("slice was modified by encoding:\nwant %v\ngot  %v", want, pids)
+		}
+	})
+}
+
 func TestEncodeTime(t *testing.T) {
 	enc := func(ts time.Time) func(*Encoder) (int, error) {
 		return func(e *Encoder) (int, error) { return e.EncodeTime(ts) }
@@ -670,6 +737,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		strs    = []string{"alpha", "", "gamma"}
 		id      = ulid.ULID{0x01, 0x93, 0x8a, 0x4c, 0x5e, 0x00, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13}
 		node    = pid.PID{0xf8, 0x1d, 0x4f, 0xae, 0x7d, 0xec, 0x41, 0xd0, 0xa7, 0x65, 0x00, 0xa0, 0xc9, 0x1e, 0x6b, 0xf6}
+		nodes   = []pid.PID{node, {}, pid.PID(fill(0xff, 16))}
 		ts      = time.Date(2026, 12, 3, 18, 7, 0, 123456789, time.UTC)
 		fixed   = []byte{0xde, 0xad, 0xbe, 0xef}
 		ada     = &person{id: 1 << 40, name: "ada"}
@@ -694,6 +762,8 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		func() (int, error) { return e.EncodeFixed(fixed) },
 		func() (int, error) { return e.EncodeULID(id) },
 		func() (int, error) { return e.EncodePID(node) },
+		func() (int, error) { return e.EncodePIDSlice(nodes) },
+		func() (int, error) { return e.EncodePIDSlice(nil) },
 		func() (int, error) { return e.EncodeTime(ts) },
 		func() (int, error) { return e.EncodeTime(time.Time{}) },
 		func() (int, error) { return e.EncodeStruct(ada) },
@@ -770,6 +840,12 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 
 	gotPID, err := d.DecodePID()
 	check("pid", err, gotPID == node)
+
+	gotPIDs, err := d.DecodePIDSlice()
+	check("pid slice", err, slices.Equal(gotPIDs, nodes))
+
+	gotPIDs, err = d.DecodePIDSlice()
+	check("nil pid slice", err, gotPIDs == nil)
 
 	gotTime, err := d.DecodeTime()
 	check("time", err, gotTime.Equal(ts))
@@ -1397,6 +1473,20 @@ func BenchmarkEncode(b *testing.B) {
 		for b.Loop() {
 			e.Reset()
 			e.EncodeULID(id)
+		}
+	})
+
+	b.Run("pids/count=16", func(b *testing.B) {
+		pids := make([]pid.PID, 16)
+		for i := range pids {
+			pids[i] = pid.PID(fill(byte(i), 16))
+		}
+		e := NewEncoder(make([]byte, 0, 512))
+
+		b.ReportAllocs()
+		for b.Loop() {
+			e.Reset()
+			e.EncodePIDSlice(pids)
 		}
 	})
 }

@@ -302,6 +302,32 @@ func (d *Decoder) DecodePID() (pid.PID, error) {
 	return out, nil
 }
 
+// Decodes a list of PIDs that was encoded by EncodePIDSlice into a new slice, which is
+// nil if the list is empty.
+//
+// The length of the list is read as the length of a string slice is: ErrNoLength is
+// returned if it cannot be parsed and io.ErrUnexpectedEOF if it is more than the bytes
+// that remain after it, in both cases without anything being decoded. A length that
+// passes that check is still not trusted: it is not used to allocate the slice, which
+// is grown as the PIDs are decoded, and a PID that the data does not hold returns the
+// error of DecodePID after the PIDs before it have been decoded.
+func (d *Decoder) DecodePIDSlice() (pids []pid.PID, err error) {
+	var length int
+	if length, err = d.readLength(); err != nil {
+		return nil, err
+	}
+
+	for range length {
+		var p pid.PID
+		if p, err = d.DecodePID(); err != nil {
+			return nil, err
+		}
+		pids = append(pids, p)
+	}
+
+	return pids, nil
+}
+
 // Decode a timestamp from the underlying buffer.
 func (d *Decoder) DecodeTime() (_ time.Time, err error) {
 	var ts int64
@@ -359,7 +385,8 @@ func (d *Decoder) readLength() (int, error) {
 	}
 
 	// The length cannot be more than the bytes that remain after it: a frame is
-	// that many bytes and a string slice is at least one byte per string. Checking
+	// that many bytes, a string slice is at least one byte per string and a PID
+	// slice is 16 bytes per PID. Checking
 	// it here stops a malformed length from overflowing an int or sizing an
 	// allocation; the length is not read when it is longer than the data.
 	if rl > uint64(len(d.buf)-d.i-k) {

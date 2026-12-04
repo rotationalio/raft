@@ -18,6 +18,7 @@ import (
 	"time"
 	"uuid"
 
+	"go.rtnl.ai/raft/pid"
 	"go.rtnl.ai/ulid"
 )
 
@@ -48,18 +49,18 @@ const mockFixedSize = 3 + 64 + 16 + 16 + 1
 
 func (m *MockData) Size() int {
 	size := mockFixedSize +
-		LenUvarint(uint64(len(m.F1))) + len(m.F1) +
-		LenUvarint(uint64(len(m.F2))) + len(m.F2) +
-		LenUvarint(uint64(m.F7)) + LenUvarint(m.F8) + LenVarint(m.F9) +
-		LenTime(m.F13)
+		SizeUvarint(uint64(len(m.F1))) + len(m.F1) +
+		SizeUvarint(uint64(len(m.F2))) + len(m.F2) +
+		SizeUvarint(uint64(m.F7)) + SizeUvarint(m.F8) + SizeVarint(m.F9) +
+		SizeTime(m.F13)
 
 	if m.F14 != nil {
 		size += m.F14.Size()
 	}
 
-	size += LenUvarint(uint64(len(m.F3)))
+	size += SizeUvarint(uint64(len(m.F3)))
 	for _, s := range m.F3 {
-		size += LenUvarint(uint64(len(s))) + len(s)
+		size += SizeUvarint(uint64(len(s))) + len(s)
 	}
 
 	return size
@@ -2177,7 +2178,7 @@ func TestWriteToReadFrom(t *testing.T) {
 
 // A uvarint holds 7 bits of the number in each byte, so a number needs another
 // byte every time that it needs 7 more bits: k bytes hold numbers below 2^(7k).
-func TestLenUvarint(t *testing.T) {
+func TestSizeUvarint(t *testing.T) {
 	tests := []struct {
 		x    uint64
 		want int
@@ -2220,7 +2221,7 @@ func TestLenUvarint(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("%d", tc.x), func(t *testing.T) {
-			if got := LenUvarint(tc.x); got != tc.want {
+			if got := SizeUvarint(tc.x); got != tc.want {
 				t.Errorf("unexpected length of uvarint %d: want %d, got %d", tc.x, tc.want, got)
 			}
 		})
@@ -2229,7 +2230,7 @@ func TestLenUvarint(t *testing.T) {
 
 // A varint is zig-zag encoded, which uses one bit for the sign: k bytes hold the
 // numbers from -2^(7k-1) up to but not including 2^(7k-1).
-func TestLenVarint(t *testing.T) {
+func TestSizeVarint(t *testing.T) {
 	tests := []struct {
 		x    int64
 		want int
@@ -2287,7 +2288,7 @@ func TestLenVarint(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(fmt.Sprintf("%d", tc.x), func(t *testing.T) {
-			if got := LenVarint(tc.x); got != tc.want {
+			if got := SizeVarint(tc.x); got != tc.want {
 				t.Errorf("unexpected length of varint %d: want %d, got %d", tc.x, tc.want, got)
 			}
 		})
@@ -2296,7 +2297,7 @@ func TestLenVarint(t *testing.T) {
 
 // The lengths must be the number of bytes that encoding/binary and the Encoder
 // write, which is what an Encodable relies on to return an exact Size().
-func TestLenVarintMatchesEncoding(t *testing.T) {
+func TestSizeVarintMatchesEncoding(t *testing.T) {
 	var (
 		buf = make([]byte, binary.MaxVarintLen64)
 		e   = &Encoder{}
@@ -2305,7 +2306,7 @@ func TestLenVarintMatchesEncoding(t *testing.T) {
 	checkUvarint := func(t *testing.T, x uint64) {
 		t.Helper()
 		want := binary.PutUvarint(buf, x)
-		if got := LenUvarint(x); got != want {
+		if got := SizeUvarint(x); got != want {
 			t.Fatalf("unexpected length of uvarint %d (%#x): binary.PutUvarint wrote %d, got %d", x, x, want, got)
 		}
 
@@ -2318,7 +2319,7 @@ func TestLenVarintMatchesEncoding(t *testing.T) {
 	checkVarint := func(t *testing.T, x int64) {
 		t.Helper()
 		want := binary.PutVarint(buf, x)
-		if got := LenVarint(x); got != want {
+		if got := SizeVarint(x); got != want {
 			t.Fatalf("unexpected length of varint %d (%#x): binary.PutVarint wrote %d, got %d", x, uint64(x), want, got)
 		}
 
@@ -2366,7 +2367,7 @@ func TestLenVarintMatchesEncoding(t *testing.T) {
 // which is a single byte even though its unix nanoseconds are not zero. The
 // length must be the number of bytes that the Encoder writes, which is what an
 // Encodable relies on to return an exact Size().
-func TestLenTime(t *testing.T) {
+func TestSizeTime(t *testing.T) {
 	var (
 		ts   = time.Date(2026, 12, 3, 18, 7, 0, 123456789, time.UTC)
 		east = time.FixedZone("east", 5*60*60)
@@ -2397,7 +2398,7 @@ func TestLenTime(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := LenTime(tc.time)
+			got := SizeTime(tc.time)
 			if got != tc.want {
 				t.Errorf("unexpected length of time %s: want %d, got %d", tc.time, tc.want, got)
 			}
@@ -2424,17 +2425,106 @@ func TestLenTime(t *testing.T) {
 			t.Fatalf("could not encode time: %v", err)
 		}
 
-		if got := LenTime(now); got != n {
+		if got := SizeTime(now); got != n {
 			t.Errorf("unexpected length of time %s: encoder wrote %d, got %d", now, n, got)
 		}
 	})
 }
 
-func BenchmarkLenVarint(b *testing.B) {
+// The sizes of slices of 16 byte identifiers, counted by hand: the uvarint of the
+// number of identifiers, which needs a second byte from 128 of them and a third
+// from 16384, and then 16 bytes for each identifier.
+var identifierSliceSizes = []struct {
+	count int
+	want  int
+}{
+	// A slice without identifiers is the byte of its count, not zero bytes.
+	{0, 1},
+	{1, 17},
+	{2, 33},
+	{3, 49},
+	{16, 257},
+	{127, 2033},
+	{128, 2050},
+	{130, 2082},
+	{16383, 262130},
+	{16384, 262147},
+}
+
+// Checks the size of a nil slice and of a slice of each number of identifiers,
+// whose size does not depend on what the identifiers are.
+func runSizeSliceTests[T ~[16]byte](t *testing.T, size func([]T) int) {
+	t.Helper()
+
+	t.Run("nil", func(t *testing.T) {
+		if got := size(nil); got != 1 {
+			t.Errorf("unexpected size of a nil slice: want 1, got %d", got)
+		}
+	})
+
+	for _, tc := range identifierSliceSizes {
+		t.Run(fmt.Sprintf("count=%d", tc.count), func(t *testing.T) {
+			ids := make([]T, tc.count)
+			if got := size(ids); got != tc.want {
+				t.Errorf("unexpected size of %d zero identifiers: want %d, got %d", tc.count, tc.want, got)
+			}
+
+			for i := range ids {
+				ids[i] = T(fill(0xff, 16))
+			}
+
+			if got := size(ids); got != tc.want {
+				t.Errorf("unexpected size of %d identifiers: want %d, got %d", tc.count, tc.want, got)
+			}
+		})
+	}
+}
+
+func TestSizeUUIDSlice(t *testing.T) {
+	runSizeSliceTests(t, SizeUUIDSlice)
+}
+
+func TestSizeULIDSlice(t *testing.T) {
+	runSizeSliceTests(t, SizeULIDSlice)
+}
+
+// The size of a PID slice must also be the number of bytes that the Encoder
+// writes, which is what an Encodable relies on to return an exact Size().
+func TestSizePIDSlice(t *testing.T) {
+	runSizeSliceTests(t, SizePIDSlice)
+
+	t.Run("matches encoding", func(t *testing.T) {
+		e := &Encoder{}
+		check := func(t *testing.T, pids []pid.PID) {
+			t.Helper()
+
+			e.Reset()
+			n, err := e.EncodePIDSlice(pids)
+			if err != nil {
+				t.Fatalf("could not encode %d pids: %v", len(pids), err)
+			}
+
+			if got := SizePIDSlice(pids); got != n || got != e.Len() {
+				t.Errorf("unexpected size of %d pids: encoder reported %d and wrote %d, got %d", len(pids), n, e.Len(), got)
+			}
+		}
+
+		check(t, nil)
+		for _, tc := range identifierSliceSizes {
+			pids := make([]pid.PID, tc.count)
+			for i := range pids {
+				pids[i] = pid.PID(fill(byte(i), 16))
+			}
+			check(t, pids)
+		}
+	})
+}
+
+func BenchmarkSizeVarint(b *testing.B) {
 	b.Run("uvarint", func(b *testing.B) {
 		var n int
 		for i := 0; b.Loop(); i++ {
-			n += LenUvarint(uint64(i) << (i & 31))
+			n += SizeUvarint(uint64(i) << (i & 31))
 		}
 		_ = n
 	})
@@ -2442,7 +2532,7 @@ func BenchmarkLenVarint(b *testing.B) {
 	b.Run("varint", func(b *testing.B) {
 		var n int
 		for i := 0; b.Loop(); i++ {
-			n += LenVarint(-int64(i) << (i & 31))
+			n += SizeVarint(-int64(i) << (i & 31))
 		}
 		_ = n
 	})

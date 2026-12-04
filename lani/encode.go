@@ -84,7 +84,7 @@ func (e *Encoder) Grow(n int) {
 // byte array and the specified byte array to be written.
 func (e *Encoder) Encode(p []byte) (int, error) {
 	// Ensure we have capacity to write exactly the frame (length + bytes)
-	size := LenUvarint(uint64(len(p))) + len(p)
+	size := SizeUvarint(uint64(len(p))) + len(p)
 	m, ok := e.tryGrowByReslice(size)
 	if !ok {
 		m = e.grow(size)
@@ -108,9 +108,9 @@ func (e *Encoder) EncodeString(s string) (int, error) {
 // of the slice and the following components are individual string frames.
 func (e *Encoder) EncodeStringSlice(strs []string) (b int, err error) {
 	// Compute the exact size needed to encode the string array
-	size := LenUvarint(uint64(len(strs)))
+	size := SizeUvarint(uint64(len(strs)))
 	for _, s := range strs {
-		size += LenUvarint(uint64(len(s))) + len(s)
+		size += SizeUvarint(uint64(len(s))) + len(s)
 	}
 
 	m, ok := e.tryGrowByReslice(size)
@@ -171,7 +171,7 @@ func (e *Encoder) EncodeUint32(n uint32) (int, error) {
 	// Ensure we have capacity to write exactly the bytes of the varint
 	// NOTE: widening incurs no performance cost, but writing a Uint32 as a Uint64
 	// would require an additional allocation and copy.
-	size := LenUvarint(uint64(n))
+	size := SizeUvarint(uint64(n))
 	m, ok := e.tryGrowByReslice(size)
 	if !ok {
 		m = e.grow(size)
@@ -182,7 +182,7 @@ func (e *Encoder) EncodeUint32(n uint32) (int, error) {
 // Encode a Uint64 to the underlying buffer.
 func (e *Encoder) EncodeUint64(n uint64) (int, error) {
 	// Ensure we have capacity to write exactly the bytes of the varint
-	size := LenUvarint(n)
+	size := SizeUvarint(n)
 	m, ok := e.tryGrowByReslice(size)
 	if !ok {
 		m = e.grow(size)
@@ -193,7 +193,7 @@ func (e *Encoder) EncodeUint64(n uint64) (int, error) {
 // Encode an Int64 to the underlying buffer.
 func (e *Encoder) EncodeInt64(n int64) (int, error) {
 	// Ensure we have capacity to write exactly the bytes of the varint
-	size := LenVarint(n)
+	size := SizeVarint(n)
 	m, ok := e.tryGrowByReslice(size)
 	if !ok {
 		m = e.grow(size)
@@ -227,6 +227,25 @@ func (e *Encoder) EncodeUUID(u uuid.UUID) (int, error) {
 // Shortcut for EncodeFixed(p[:])
 func (e *Encoder) EncodePID(p pid.PID) (int, error) {
 	return e.EncodeFixed(p[:])
+}
+
+// Encodes a list of PIDs as the varint of its length followed by the 16 bytes of each
+// PID in order; a nil list and an empty list are both encoded as a length of zero.
+func (e *Encoder) EncodePIDSlice(pids []pid.PID) (n int, err error) {
+	var m int
+	if m, err = e.EncodeUint64(uint64(len(pids))); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	for _, p := range pids {
+		if m, err = e.EncodePID(p); err != nil {
+			return n + m, err
+		}
+		n += m
+	}
+
+	return n, nil
 }
 
 // Encode a timestamp as a unix epoch int64 with nanoseconds resolution; the zero

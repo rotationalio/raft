@@ -778,6 +778,115 @@ func TestDecodePID(t *testing.T) {
 	))
 }
 
+// A PID slice is the uvarint of the number of PIDs and then the 16 bytes of each
+// of them. A slice without PIDs is decoded as nil, which is what a nil and an
+// empty slice are encoded as; no PIDs are returned with an error. The errors are
+// those of a string slice: nothing is read when the count is an error, which it
+// is when it is more than the bytes that follow it, but the PIDs before a PID
+// that is an error have been read.
+func TestDecodePIDSlice(t *testing.T) {
+	var (
+		seqPID = pid.PID(seq(16))
+		maxPID = pid.PID(fill(0xff, 16))
+
+		// A PID of a number has it in its first 8 bytes and zeros in its last 8.
+		number = wire([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, fill(0x00, 8))
+		numPID = pid.PID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+
+		// The uvarint of the largest uint64.
+		maxUint64 = wire(fill(0xff, 9), []byte{0x01})
+	)
+
+	// 130 PIDs have a two byte count; every byte of PID i is i.
+	many := make([]pid.PID, 130)
+	manyData := []byte{0x82, 0x01}
+	for i := range many {
+		many[i] = pid.PID(fill(byte(i), 16))
+		manyData = append(manyData, fill(byte(i), 16)...)
+	}
+
+	runDecodeTests(t, (*Decoder).DecodePIDSlice, []decodeTest[[]pid.PID]{
+		{name: "no pids", data: []byte{0x00}, read: 1},
+		{name: "no pids followed by data", data: wire([]byte{0x00}, seq(16)), read: 1},
+		{name: "one pid", data: wire([]byte{0x01}, seq(16)), want: []pid.PID{seqPID}, read: 17},
+		// A zero PID is a PID of the slice, which is not a slice without PIDs.
+		{name: "one zero pid", data: wire([]byte{0x01}, fill(0x00, 16)), want: []pid.PID{{}}, read: 17},
+		{name: "number", data: wire([]byte{0x01}, number), want: []pid.PID{numPID}, read: 17},
+		{
+			name: "pids in the order of the data",
+			data: wire([]byte{0x03}, fill(0xff, 16), seq(16), number),
+			want: []pid.PID{maxPID, seqPID, numPID},
+			read: 49,
+		},
+		{
+			name: "zero pid between pids",
+			data: wire([]byte{0x03}, seq(16), fill(0x00, 16), fill(0xff, 16)),
+			want: []pid.PID{seqPID, {}, maxPID},
+			read: 49,
+		},
+		{name: "repeated pid", data: wire([]byte{0x02}, seq(16), seq(16)), want: []pid.PID{seqPID, seqPID}, read: 33},
+		{name: "followed by data", data: wire([]byte{0x01}, seq(20)), want: []pid.PID{seqPID}, read: 17},
+		{name: "two byte count", data: manyData, want: many, read: 2082},
+
+		{name: "no data", err: io.EOF},
+		{name: "unterminated count", data: []byte{0x80}, err: ErrNoLength},
+		{name: "unterminated count of ten bytes", data: fill(0x80, 10), err: ErrNoLength},
+		{name: "count over 64 bits", data: wire(fill(0xff, 9), []byte{0x02}), err: ErrNoLength},
+		{name: "count without pids", data: []byte{0x01}, err: io.ErrUnexpectedEOF},
+		{name: "more pids than bytes", data: []byte{0x03, 0x00, 0x00}, err: io.ErrUnexpectedEOF},
+		{name: "one pid more than bytes", data: wire([]byte{0x11}, seq(16)), err: io.ErrUnexpectedEOF},
+		{name: "count of max uint64", data: maxUint64, err: io.ErrUnexpectedEOF},
+		{name: "count of max uint64 with pids", data: wire(maxUint64, seq(32)), err: io.ErrUnexpectedEOF},
+
+		// A count that is no more than the bytes that follow it is read, as are
+		// the PIDs before the PID that the data does not hold.
+		{name: "pid one byte short", data: wire([]byte{0x01}, seq(15)), read: unspecified, err: io.ErrUnexpectedEOF},
+		{name: "one byte of a pid", data: []byte{0x01, 0xab}, read: unspecified, err: io.ErrUnexpectedEOF},
+		{name: "without its last pid", data: wire([]byte{0x02}, seq(16)), read: unspecified, err: io.EOF},
+		{name: "last pid one byte short", data: wire([]byte{0x02}, seq(31)), read: unspecified, err: io.ErrUnexpectedEOF},
+		{name: "as many pids as bytes", data: wire([]byte{0x10}, seq(16)), read: unspecified, err: io.EOF},
+	})
+
+	// The PIDs are copies of the data: neither can be modified by writing to the
+	// other.
+	t.Run("copy", func(t *testing.T) {
+		data := wire([]byte{0x02}, seq(16), fill(0xff, 16), []byte{0x7f})
+		orig := bytes.Clone(data)
+		d := NewDecoder(data)
+
+		pids, err := d.DecodePIDSlice()
+		if err != nil {
+			t.Fatalf("could not decode pid slice: %v", err)
+		}
+
+		copy(data[1:], fill(0xee, 32))
+		if want := []pid.PID{seqPID, maxPID}; !slices.Equal(pids, want) {
+			t.Errorf("pids were modified by writing to the data:\nwant %v\ngot  %v", want, pids)
+		}
+
+		copy(data, orig)
+		pids[0], pids[1] = pid.PID{}, pid.PID{}
+		if !bytes.Equal(data, orig) {
+			t.Errorf("data was modified by writing to the pids:\nwant %x\ngot  %x", orig, data)
+		}
+
+		if c, err := d.DecodeByte(); err != nil || c != 0x7f {
+			t.Errorf("unexpected byte decoded after the pid slice: want 0x7f, got %#x (%v)", c, err)
+		}
+	})
+
+	// The count is not trusted: no space is allocated for a count that is more
+	// than the bytes that follow it, however many PIDs it says that there are.
+	t.Run("allocations", func(t *testing.T) {
+		for _, count := range [][]byte{{0x80, 0x80, 0x80, 0x80, 0x04}, maxUint64} {
+			d := NewDecoder(count)
+			if allocs := testing.AllocsPerRun(100, func() { d.i = 0; d.DecodePIDSlice() }); allocs > 0 {
+				t.Errorf("expected no allocations to decode the count %x without pids, got %v", count, allocs)
+			}
+		}
+	})
+}
+
 // A timestamp is the varint of its unix nanoseconds and is decoded in UTC, which
 // is compared here along with the instant in time. Zero is the zero time and not
 // the unix epoch, which the encoder does not write.
@@ -897,6 +1006,7 @@ func TestDecodeLongerThanData(t *testing.T) {
 		strs  = func(d *Decoder) error { _, err := d.DecodeStringSlice(); return err }
 		uid   = func(d *Decoder) error { _, err := d.DecodeUUID(); return err }
 		node  = func(d *Decoder) error { _, err := d.DecodePID(); return err }
+		nodes = func(d *Decoder) error { _, err := d.DecodePIDSlice(); return err }
 
 		// The uvarints of the largest int64, the number after it, which is
 		// negative as an int, and the largest uint64.
@@ -942,6 +1052,23 @@ func TestDecodeLongerThanData(t *testing.T) {
 		{"pid/one byte short", node, seq(15), io.ErrUnexpectedEOF},
 		{"pid/one byte", node, seq(1), io.ErrUnexpectedEOF},
 		{"pid/no data", node, nil, io.EOF},
+
+		// The count of a PID slice is compared to the bytes that follow it, as
+		// the count of a string slice is, so the data cannot hold more PIDs than
+		// it has bytes. A count that is no more than the bytes is an error at
+		// the PID that is missing, which is io.EOF after a whole PID.
+		{"pid slice/all of the data", nodes, wire([]byte{0x02}, seq(32)), nil},
+		{"pid slice/one pid more", nodes, wire([]byte{0x03}, seq(32)), io.EOF},
+		{"pid slice/one byte short", nodes, wire([]byte{0x02}, seq(31)), io.ErrUnexpectedEOF},
+		{"pid slice/a pid in every byte", nodes, wire([]byte{0x20}, seq(32)), io.EOF},
+		{"pid slice/one pid more than bytes", nodes, wire([]byte{0x21}, seq(32)), io.ErrUnexpectedEOF},
+		{"pid slice/no data", nodes, []byte{0x01}, io.ErrUnexpectedEOF},
+		{"pid slice/count of max uint32", nodes, []byte{0xff, 0xff, 0xff, 0xff, 0x0f}, io.ErrUnexpectedEOF},
+		{"pid slice/count of max int64", nodes, maxInt64, io.ErrUnexpectedEOF},
+		{"pid slice/count of max int64 with data", nodes, wire(maxInt64, seq(40)), io.ErrUnexpectedEOF},
+		{"pid slice/count overflows int64", nodes, minInt64, io.ErrUnexpectedEOF},
+		{"pid slice/count of max uint64", nodes, maxUint64, io.ErrUnexpectedEOF},
+		{"pid slice/count of max uint64 with data", nodes, wire(maxUint64, seq(48)), io.ErrUnexpectedEOF},
 	}
 
 	for _, tc := range tests {
@@ -1056,6 +1183,21 @@ func modelStrings(data []byte) (strs []string, n int, ok bool) {
 	return strs, n, true
 }
 
+// modelPIDs reads a PID slice from the start of the data, which is nil when it
+// has no PIDs.
+func modelPIDs(data []byte) (pids []pid.PID, n int, ok bool) {
+	count, n, ok := modelUvarint(data, binary.MaxVarintLen64)
+	if !ok || count > uint64(len(data)-n)/16 {
+		return nil, 0, false
+	}
+
+	for range count {
+		pids = append(pids, pid.PID(data[n:n+16]))
+		n += 16
+	}
+	return pids, n, true
+}
+
 // A person that is decoded as a struct, which is nil when its marker is false.
 type decodedPerson struct {
 	person person
@@ -1086,7 +1228,7 @@ func modelStruct(data []byte) (p decodedPerson, n int, ok bool) {
 }
 
 // The number of methods that an operation chooses from.
-const decoderOperations = 16
+const decoderOperations = 17
 
 // The numbers of fixed bytes that the largest arguments of an operation decode,
 // none of which can be decoded from the data of these tests: they are negative
@@ -1241,6 +1383,9 @@ func checkDecodes(t *testing.T, data, ops []byte) (decoded int) {
 				want, read = pid.PID(rest[:16]), 16
 			}
 			got, err = d.DecodePID()
+		case 16:
+			want, read, ok = modelPIDs(rest)
+			got, err = d.DecodePIDSlice()
 		}
 
 		if d.i < start || d.i > len(orig) {
@@ -1323,6 +1468,12 @@ func operationsData(ops []byte) (data []byte, values int) {
 				data = binary.AppendUvarint(data, uint64(arg)<<20)
 				data = append(binary.AppendUvarint(data, uint64(arg/4)), fill('p', int(arg/4))...)
 			}
+		case 16:
+			count := int(arg % 5)
+			data = binary.AppendUvarint(data, uint64(count))
+			for j := range count {
+				data = append(data, fill(arg+byte(j), 16)...)
+			}
 		}
 	}
 	return data, values
@@ -1375,6 +1526,7 @@ func FuzzDecoder(f *testing.F) {
 		{3, 1, 9, 250, 9, 252, 9, 254, 9, 3, 9, 0},
 		{14, 0, 14, 1, 4, 1, 14, 64, 14, 255, 3, 7},
 		{15, 0, 15, 255, 10, 3, 15, 7, 3, 1, 15, 9},
+		{16, 0, 16, 4, 15, 1, 16, 255, 3, 7, 16, 9},
 	} {
 		data, _ := operationsData(ops)
 		f.Add(data, ops)
@@ -1393,6 +1545,7 @@ func FuzzDecoder(f *testing.F) {
 	f.Add(fill(0x80, 64), every)
 	f.Add(fill(0x7f, 64), every)
 	f.Add(wire(fill(0xff, 8), []byte{0x7f}, seq(32)), []byte{7, 0, 9, 253, 0, 0, 2, 0})
+	f.Add(wire(fill(0xff, 9), []byte{0x01}, seq(40)), []byte{16, 0, 3, 0, 16, 0})
 
 	f.Fuzz(func(t *testing.T, data, ops []byte) {
 		checkDecodes(t, data, ops)
@@ -1517,6 +1670,20 @@ func BenchmarkDecode(b *testing.B) {
 		for b.Loop() {
 			d.i = 0
 			d.DecodeULID()
+		}
+	})
+
+	b.Run("pids/count=16", func(b *testing.B) {
+		data := []byte{16}
+		for i := range 16 {
+			data = append(data, fill(byte(i), 16)...)
+		}
+		d := NewDecoder(data)
+
+		b.ReportAllocs()
+		for b.Loop() {
+			d.i = 0
+			d.DecodePIDSlice()
 		}
 	})
 

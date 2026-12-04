@@ -64,3 +64,25 @@ type Storage interface {
 	// that it does not compact an index greater than the last applied index.
 	Compact(compactIndex uint64) error
 }
+
+// StateMachine is an interface that must be implemented by the application to apply
+// log entries that are committed by the Raft node and to provide a snapshot of the
+// current state of the application. For example consider an application that maintains
+// a key-value store. Entries in the distributed log hold commands such as Put, Get, or
+// Set and committed entries are applied to the state machine to update the key-value
+// store. The state machine CreateSnapshot command would return the current value for
+// all keys in the the store at the specified index so that the snapshot can be used
+// to bring other nodes up to date without having to replay the entire log of entries.
+type StateMachine interface {
+	// Apply the committed log entries to the state machine. Raft guarantees that the
+	// entries have been committed by the majority of the cluster and are durable.
+	// If the Apply method returns an error, the Raft instance will not advance the
+	// last applied index and may attempt to apply the same entries again, so all calls
+	// to Apply should be idempotent.
+	Apply(entries []*Entry) error
+
+	// Create a snapshot of the current state of the application. The snapshot should
+	// include all of the data that is needed to bring the node up to date to and
+	// including the last applied index (the index passed into CreateSnapshot).
+	CreateSnapshot(term, index uint64) (*Snapshot, error)
+}

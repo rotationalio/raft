@@ -61,7 +61,7 @@ func encodeFrame(e *Encoder, v Encodable) (err error) {
 	}
 
 	start := e.Len()
-	header := LenUvarint(uint64(size))
+	header := SizeUvarint(uint64(size))
 	e.Grow(header + size)
 
 	if _, err = e.EncodeUint64(uint64(size)); err != nil {

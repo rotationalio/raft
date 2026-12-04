@@ -20,10 +20,12 @@ The encoding has no field numbers and no type definitions. The data format is ge
 2. Metadata: single bytes and fixed length identifiers (such as the 16 bytes of a `pid.PID`) are written as they are, unsigned integers as uvarints and timestamps as the zig-zag varint of their Unix nanoseconds, with `0` for the zero time.
 3. Variable length data: the length of the data as a uvarint, followed by the data.
 
-| Struct     | Encoding                                                                                                                         |
-|:-----------|:---------------------------------------------------------------------------------------------------------------------------------|
-| `Entry`    | version (1 byte), type (1 byte), term (uvarint), index (uvarint), data length (uvarint), data                                    |
-| `Snapshot` | version (1 byte), term (uvarint), index (uvarint), leader (16 bytes), created (varint), data length (uvarint), data              |
+| Struct      | Encoding                                                                                                                         |
+|:------------|:---------------------------------------------------------------------------------------------------------------------------------|
+| `Entry`     | version (1 byte), type (1 byte), term (uvarint), index (uvarint), data length (uvarint), data                                    |
+| `Snapshot`  | version (1 byte), term (uvarint), index (uvarint), leader (16 bytes), created (varint), data length (uvarint), data              |
+| `HardState` | version (1 byte), term (uvarint), vote (16 bytes), commit (uvarint)                                                              |
+| `Quorum`    | version (1 byte), then the peers, replicas, outgoing and demoted lists, each as its length (uvarint) and PIDs (16 bytes each)    |
 
 For example, `Entry{Type: EntryNormal, Term: 7, Index: 42, Data: []byte("hello")}` is marshaled as the 11 bytes `0a 01 00 07 2a 05 68 65 6c 6c 6f`: a frame of 10 bytes that holds the version, the type, the term, the index and the 5 bytes of the data.
 

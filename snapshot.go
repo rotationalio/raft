@@ -45,7 +45,7 @@ const snapshotBaseSize = 17
 // timestamp, and data length, and the data. It does not include the size of the frame
 // that the snapshot is marshaled in.
 func (s Snapshot) Size() int {
-	return snapshotBaseSize + lani.LenUvarint(s.Term) + lani.LenUvarint(s.Index) + lani.LenTime(s.Created) + lani.LenUvarint(uint64(len(s.Data))) + len(s.Data)
+	return snapshotBaseSize + lani.SizeUvarint(s.Term) + lani.SizeUvarint(s.Index) + lani.SizeTime(s.Created) + lani.SizeUvarint(uint64(len(s.Data))) + len(s.Data)
 }
 
 // Returns true if and only if the two snapshots are identical including the secondary

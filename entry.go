@@ -64,7 +64,7 @@ const entryBaseSize = 2
 // version, a byte for the type, the varints of the term, index, and data length, and
 // the data. It does not include the size of the frame that the entry is marshaled in.
 func (e Entry) Size() int {
-	return entryBaseSize + lani.LenUvarint(e.Term) + lani.LenUvarint(e.Index) + lani.LenUvarint(uint64(len(e.Data))) + len(e.Data)
+	return entryBaseSize + lani.SizeUvarint(e.Term) + lani.SizeUvarint(e.Index) + lani.SizeUvarint(uint64(len(e.Data))) + len(e.Data)
 }
 
 // Returns true if and only if the two entries are identical including the type and

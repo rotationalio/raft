@@ -9,12 +9,16 @@ import (
 	"io"
 	"math/bits"
 	"time"
+	"uuid"
+
+	"go.rtnl.ai/raft/pid"
+	"go.rtnl.ai/ulid"
 )
 
 // Specifies the interface for objects that can be encoded using lani.
 type Encodable interface {
 	// Must return the exact number of bytes that will be written by Encode. For varints
-	// use the LenUvarint and LenVarint functions to get the size of the encoded value.
+	// use the SizeUvarint and SizeVarint functions to get the size of the encoded value.
 	Size() int
 
 	// The object itself will decide how to encode itself into the encoder, generally by
@@ -182,24 +186,39 @@ func ReadFrom(r io.Reader, v Decodable) (n int64, err error) {
 // Helper Functions
 //============================================================================
 
-// LenUvarint returns the number of bytes that binary.PutUvarint writes for x.
-func LenUvarint(x uint64) int {
+// SizeUvarint returns the number of bytes that binary.PutUvarint writes for x.
+func SizeUvarint(x uint64) int {
 	return (bits.Len64(x|1) + 6) / 7
 }
 
-// LenVarint returns the number of bytes that binary.PutVarint writes for x, which
+// SizeVarint returns the number of bytes that binary.PutVarint writes for x, which
 // is the length of the uvarint of the zig-zag encoding of x.
-func LenVarint(x int64) int {
-	return LenUvarint(uint64(x<<1 ^ x>>63))
+func SizeVarint(x int64) int {
+	return SizeUvarint(uint64(x<<1 ^ x>>63))
 }
 
-// LenTime returns the number of bytes that Encoder.EncodeTime writes for t: one
+// SizeTime returns the number of bytes that Encoder.EncodeTime writes for t: one
 // byte for the zero time and otherwise the length of the varint of its unix
 // nanoseconds. Nothing is written for a time that EncodeTime rejects with
 // ErrUnrepresentableTime, for which the length returned is from 1 to 10 bytes.
-func LenTime(t time.Time) int {
+func SizeTime(t time.Time) int {
 	if t.IsZero() {
 		return 1
 	}
-	return LenVarint(t.UnixNano())
+	return SizeVarint(t.UnixNano())
+}
+
+// Size of uuid.UUID, ulid.ULID, and pid.PID.
+const uuSize = 16
+
+func SizeUUIDSlice(uuids []uuid.UUID) int {
+	return SizeUvarint(uint64(len(uuids))) + uuSize*len(uuids)
+}
+
+func SizeULIDSlice(ulids []ulid.ULID) int {
+	return SizeUvarint(uint64(len(ulids))) + uuSize*len(ulids)
+}
+
+func SizePIDSlice(pids []pid.PID) int {
+	return SizeUvarint(uint64(len(pids))) + uuSize*len(pids)
 }

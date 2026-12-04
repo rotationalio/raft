@@ -117,9 +117,10 @@ func (r *repeatReader) Read(p []byte) (int, error) {
 //
 //   - lani and gob produce a new []byte for every struct; gob needs a new
 //     encoder to do so, which writes the type definition with every struct.
-//   - lani-reuse and gob-stream write into a reused buffer; gob-stream uses one
-//     long-lived encoder, so the type definition is only written once and is
-//     excluded from the measurement.
+//   - lani-reuse and gob-stream write into a reused buffer; lani-reuse appends
+//     the same frame that lani marshals to a reused []byte with Append, and
+//     gob-stream uses one long-lived encoder, so the type definition is only
+//     written once and is excluded from the measurement.
 func BenchmarkMockDataMarshal(b *testing.B) {
 	for _, bm := range benchMocks {
 		mock := bm.mock()
@@ -155,20 +156,19 @@ func BenchmarkMockDataMarshal(b *testing.B) {
 			})
 
 			b.Run("codec=lani-reuse", func(b *testing.B) {
-				var n int
-
-				e := &Encoder{}
-				e.Grow(mock.Size())
+				// The first value grows the buffer to the size of the frame.
+				buf, err := Append(nil, mock)
+				if err != nil {
+					b.Fatal(err)
+				}
 
 				b.ReportAllocs()
 				for b.Loop() {
-					e.Reset()
-					if _, err := mock.Encode(e); err != nil {
+					if buf, err = Append(buf[:0], mock); err != nil {
 						b.Fatal(err)
 					}
-					n = e.Len()
 				}
-				b.ReportMetric(float64(n), "wire-bytes")
+				b.ReportMetric(float64(len(buf)), "wire-bytes")
 			})
 
 			b.Run("codec=gob-stream", func(b *testing.B) {

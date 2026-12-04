@@ -198,11 +198,10 @@ func (d *Decoder) DecodeInt64() (int64, error) {
 // ErrNegativeLength if n is negative and nil without an error if n is zero, even
 // when all of the data has been decoded, because no bytes are encoded for it.
 //
-// The slice that is returned aliases the data that the decoder was created with
-// and is not a copy: writing to it modifies the data and it is only valid for as
-// long as the data is not modified. Its capacity is limited to n, so appending to
-// it allocates a new slice instead of overwriting the data that follows. Copy the
-// slice, e.g. with bytes.Clone, to retain or modify the bytes.
+// The slice that is returned is a copy of the bytes, as the slice returned by
+// Decode is: it does not alias the data that the decoder was created with, so it
+// can be retained and modified after that data is overwritten. ReadFrom relies on
+// this to decode from a read buffer that it reuses for the next frame.
 func (d *Decoder) DecodeFixed(n int) ([]byte, error) {
 	if n < 0 {
 		return nil, ErrNegativeLength
@@ -221,13 +220,40 @@ func (d *Decoder) DecodeFixed(n int) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 
-	// Limit the capacity of the bytes to the stop index.
-	j := d.i + n
-	out := d.buf[d.i:j:j]
+	// Copy the bytes; n has been checked against the data so it is safe to allocate.
+	out := make([]byte, n)
+	copy(out, d.buf[d.i:])
 
 	// Advance the read index
-	d.i = j
+	d.i += n
 	return out, nil
+}
+
+// Decode fixed bytes from the buffer into dst without using a frame and without
+// allocating: exactly len(dst) bytes are decoded, so a struct decodes an array
+// field in place with DecodeFixedTo(s.field[:]). As with DecodeFixed, nothing is
+// decoded and no error is returned if dst is empty, even when all of the data has
+// been decoded, because no bytes are encoded for it.
+//
+// If an error is returned then nothing has been decoded and dst is not modified:
+// io.EOF if all of the data has been decoded and io.ErrUnexpectedEOF if fewer
+// bytes than len(dst) remain.
+func (d *Decoder) DecodeFixedTo(dst []byte) error {
+	if len(dst) == 0 {
+		return nil
+	}
+
+	if d.i >= len(d.buf) {
+		return io.EOF
+	}
+
+	if len(dst) > len(d.buf)-d.i {
+		return io.ErrUnexpectedEOF
+	}
+
+	// Copy the bytes and advance the read index
+	d.i += copy(dst, d.buf[d.i:])
+	return nil
 }
 
 // Decode a ULID as 16 fixed bytes from the underlying buffer.

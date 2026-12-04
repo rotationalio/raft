@@ -1,6 +1,7 @@
 package lani
 
 import (
+	"bufio"
 	"bytes"
 	crand "crypto/rand"
 	"encoding/binary"
@@ -11,7 +12,9 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 	"uuid"
 
@@ -129,10 +132,7 @@ func (m *MockData) Decode(d *Decoder) (err error) {
 		case 9:
 			m.F9, err = d.DecodeInt64()
 		case 10:
-			var buf []byte
-			if buf, err = d.DecodeFixed(64); err == nil {
-				copy(m.F10[:], buf)
-			}
+			err = d.DecodeFixedTo(m.F10[:])
 		case 11:
 			m.F11, err = d.DecodeULID()
 		case 12:
@@ -281,12 +281,13 @@ func zeroMock() (m *MockData, fields [14][]byte) {
 	return &MockData{}, fields
 }
 
-// A mock data struct and the bytes that it must be marshaled to and unmarshaled
-// from.
+// A mock data struct, the bytes that it must be encoded to and decoded from, and
+// the frame of those bytes that it must be marshaled to and unmarshaled from.
 type mockTest struct {
-	name string
-	mock *MockData
-	wire []byte
+	name  string
+	mock  *MockData
+	wire  []byte
+	frame []byte
 }
 
 // Returns a test of the mock data structs that are made by the given functions,
@@ -309,6 +310,8 @@ func newMockTest(name string, order []int, mocks ...func() (*MockData, [14][]byt
 			tc.wire = append(tc.wire, fields[field-1]...)
 		}
 	}
+
+	tc.frame = framed(tc.wire)
 	return tc
 }
 
@@ -333,6 +336,139 @@ type sized struct {
 
 func (s sized) Size() int { return s.size }
 
+// empty is an Encodable and Decodable without any fields, which is encoded as no
+// bytes: its frame is only the size of zero.
+type empty struct{}
+
+func (empty) Size() int                    { return 0 }
+func (empty) Encode(*Encoder) (int, error) { return 0, nil }
+func (empty) Decode(*Decoder) error        { return nil }
+
+// counters is an Encodable and Decodable that is decoded without an allocation,
+// so that the allocations of ReadFrom itself can be counted.
+type counters struct {
+	id    ulid.ULID
+	term  uint64
+	index uint64
+	live  bool
+}
+
+func (c *counters) Size() int {
+	return 16 + wantUvarintLen(c.term) + wantUvarintLen(c.index) + 1
+}
+
+func (c *counters) Encode(e *Encoder) (n int, err error) {
+	var m int
+	if m, err = e.EncodeULID(c.id); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	if m, err = e.EncodeUint64(c.term); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	if m, err = e.EncodeUint64(c.index); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	m, err = e.EncodeBool(c.live)
+	return n + m, err
+}
+
+func (c *counters) Decode(d *Decoder) (err error) {
+	if c.id, err = d.DecodeULID(); err != nil {
+		return err
+	}
+
+	if c.term, err = d.DecodeUint64(); err != nil {
+		return err
+	}
+
+	if c.index, err = d.DecodeUint64(); err != nil {
+		return err
+	}
+
+	c.live, err = d.DecodeBool()
+	return err
+}
+
+// packet is an Encodable and Decodable that keeps the slices that the decoder
+// returns for its four fixed bytes and for its frame, without copying them.
+type packet struct {
+	head []byte
+	body []byte
+}
+
+func (p *packet) Size() int {
+	return len(p.head) + wantUvarintLen(uint64(len(p.body))) + len(p.body)
+}
+
+func (p *packet) Encode(e *Encoder) (n int, err error) {
+	if n, err = e.EncodeFixed(p.head); err != nil {
+		return n, err
+	}
+
+	m, err := e.Encode(p.body)
+	return n + m, err
+}
+
+func (p *packet) Decode(d *Decoder) (err error) {
+	if p.head, err = d.DecodeFixed(4); err != nil {
+		return err
+	}
+	p.body, err = d.Decode()
+	return err
+}
+
+var (
+	errTestWrite = errors.New("test write failure")
+	errTestRead  = errors.New("test read failure")
+)
+
+// failWriter is a writer that accepts a limited number of bytes and then fails;
+// it counts the calls to Write and keeps the bytes that it accepted.
+type failWriter struct {
+	limit int
+	calls int
+	buf   bytes.Buffer
+}
+
+func (w *failWriter) Write(p []byte) (int, error) {
+	w.calls++
+	if n := w.limit - w.buf.Len(); len(p) > n {
+		w.buf.Write(p[:n])
+		return n, errTestWrite
+	}
+	return w.buf.Write(p)
+}
+
+// shortWriter is a misbehaving writer that accepts a limited number of bytes and
+// then writes fewer bytes than it is given without returning an error.
+type shortWriter struct {
+	limit int
+	buf   bytes.Buffer
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	return w.buf.Write(p[:min(len(p), w.limit-w.buf.Len())])
+}
+
+// raw is an Encodable and Decodable that is encoded as exactly its bytes, without
+// a length, and decoded from all of the bytes that remain in the decoder, so that
+// a test can choose the size of its frame.
+type raw []byte
+
+func (r raw) Size() int                      { return len(r) }
+func (r raw) Encode(e *Encoder) (int, error) { return e.EncodeFixed(r) }
+
+func (r *raw) Decode(d *Decoder) (err error) {
+	*r, err = d.DecodeFixed(len(d.buf) - d.i)
+	return err
+}
+
 // Returns the order of the fields of a mock data struct for a fuzz seed: a
 // permutation of the field numbers 1-14 that is always the same for a seed.
 func fuzzOrder(seed uint64) []int {
@@ -355,14 +491,20 @@ func TestMarshal(t *testing.T) {
 			want []byte
 		}
 
+		// The data is a frame: the size of the encoding and then the encoding.
 		tests := []test{
-			{"pointer receiver", &person{id: 300, name: "ada"}, []byte{0xac, 0x02, 0x03, 'a', 'd', 'a'}},
-			{"value receiver", flag(0x2a), []byte{0x2a}},
-			{"slice", blob("ab"), []byte{0x02, 'a', 'b'}},
+			{"pointer receiver", &person{id: 300, name: "ada"}, []byte{0x06, 0xac, 0x02, 0x03, 'a', 'd', 'a'}},
+			{"value receiver", flag(0x2a), []byte{0x01, 0x2a}},
+			{"slice", blob("ab"), []byte{0x03, 0x02, 'a', 'b'}},
+			{"no fields", empty{}, []byte{0x00}},
+			{"largest size of one byte", raw(seq(127)), wire([]byte{0x7f}, seq(127))},
+			{"smallest size of two bytes", raw(seq(128)), wire([]byte{0x80, 0x01}, seq(128))},
+			{"largest size of two bytes", raw(seq(16383)), wire([]byte{0xff, 0x7f}, seq(16383))},
+			{"smallest size of three bytes", raw(seq(16384)), wire([]byte{0x80, 0x80, 0x01}, seq(16384))},
 		}
 
 		for _, tc := range mockTests() {
-			tests = append(tests, test{"mock data/" + tc.name, tc.mock, tc.wire})
+			tests = append(tests, test{"mock data/" + tc.name, tc.mock, tc.frame})
 		}
 
 		for _, tc := range tests {
@@ -376,41 +518,70 @@ func TestMarshal(t *testing.T) {
 					t.Errorf("unexpected data marshaled:\nwant %x\ngot  %x", tc.want, data)
 				}
 
-				// Every Encodable in these tests reports its exact size.
-				if size := tc.v.Size(); size != len(data) {
-					t.Errorf("expected Size() to be the %d bytes marshaled, got %d", len(data), size)
+				// The data is the Size() bytes of the encoding and the bytes of
+				// that size, which is not counted in it.
+				size := tc.v.Size()
+				if want := wantUvarintLen(uint64(size)) + size; want != len(data) {
+					t.Errorf("expected %d bytes for a Size() of %d to be marshaled, got %d", want, size, len(data))
 				}
 			})
 		}
 	})
 
-	// Size() only reserves space in the encoder: the data is what Encode writes,
-	// with nothing missing when Size() is too small and no padding when it is
-	// too large.
-	t.Run("size hint", func(t *testing.T) {
+	// Size() is written to the frame before the value is encoded, so the frame
+	// would not be the size that it says it is if Encode wrote any other number
+	// of bytes: that is an error and not a corrupt frame.
+	t.Run("size mismatch", func(t *testing.T) {
 		tc := newMockTest("", shuffledOrder, fullMock, zeroMock)
-		for _, size := range []int{0, 1, smallBufferSize, len(tc.wire) - 1, len(tc.wire) + 1, 2 * len(tc.wire), 1 << 16} {
+
+		sizes := []int{
+			0, 1, smallBufferSize, len(tc.wire) - 1, len(tc.wire) + 1, 2 * len(tc.wire), 1 << 16,
+			// The length of the frame, and negative sizes whose uvarint is so long
+			// that the size and the length of its uvarint add up to a positive size.
+			len(tc.frame), -1, -10, -11, -len(tc.wire), math.MinInt,
+		}
+
+		for _, size := range sizes {
 			t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
-				data, err := Marshal(sized{Encodable: tc.mock, size: size})
-				if err != nil {
-					t.Fatalf("could not marshal: %v", err)
+				var (
+					data []byte
+					err  error
+				)
+
+				if r := catch(func() { data, err = Marshal(sized{Encodable: tc.mock, size: size}) }); r != nil {
+					t.Fatalf("unexpected panic: %v", r)
 				}
 
-				if !bytes.Equal(data, tc.wire) {
-					t.Errorf("unexpected data marshaled:\nwant %x\ngot  %x", tc.wire, data)
+				if !errors.Is(err, ErrSizeMismatch) {
+					t.Errorf("unexpected error: want %v, got %v", ErrSizeMismatch, err)
+				}
+
+				if data != nil {
+					t.Errorf("expected no data to be returned with an error, got %x", data)
 				}
 			})
 		}
 
-		t.Run("nothing encoded", func(t *testing.T) {
-			// A mock without an order has a size but does not encode any fields.
-			data, err := Marshal(&MockData{})
+		t.Run("exact size", func(t *testing.T) {
+			data, err := Marshal(sized{Encodable: tc.mock, size: len(tc.wire)})
 			if err != nil {
 				t.Fatalf("could not marshal: %v", err)
 			}
 
-			if len(data) != 0 {
-				t.Errorf("expected no data to be marshaled, got %x", data)
+			if !bytes.Equal(data, tc.frame) {
+				t.Errorf("unexpected data marshaled:\nwant %x\ngot  %x", tc.frame, data)
+			}
+		})
+
+		t.Run("nothing encoded", func(t *testing.T) {
+			// A mock without an order has a size but does not encode any fields.
+			data, err := Marshal(&MockData{})
+			if !errors.Is(err, ErrSizeMismatch) {
+				t.Errorf("unexpected error: want %v, got %v", ErrSizeMismatch, err)
+			}
+
+			if data != nil {
+				t.Errorf("expected no data to be returned with an error, got %x", data)
 			}
 		})
 	})
@@ -461,18 +632,361 @@ func TestMarshal(t *testing.T) {
 			t.Fatalf("could not marshal: %v", err)
 		}
 
-		if !bytes.Equal(first, tc.wire) {
-			t.Errorf("data was modified by the next call to marshal:\nwant %x\ngot  %x", tc.wire, first)
+		if !bytes.Equal(first, tc.frame) {
+			t.Errorf("data was modified by the next call to marshal:\nwant %x\ngot  %x", tc.frame, first)
 		}
 
 		for i := range first {
 			first[i] = 0xff
 		}
 
-		if !bytes.Equal(second, tc.wire) {
-			t.Errorf("data was modified by writing to earlier data:\nwant %x\ngot  %x", tc.wire, second)
+		if !bytes.Equal(second, tc.frame) {
+			t.Errorf("data was modified by writing to earlier data:\nwant %x\ngot  %x", tc.frame, second)
 		}
 	})
+}
+
+func TestAppend(t *testing.T) {
+	// The destinations that a value is appended to, each of which is made anew
+	// for every test because a value is written into its capacity.
+	destinations := []struct {
+		name string
+		dst  func() []byte
+	}{
+		{"nil", func() []byte { return nil }},
+		{"empty", func() []byte { return []byte{} }},
+		{"empty with capacity", func() []byte { return make([]byte, 0, 1024) }},
+		{"data", func() []byte { return slices.Clip([]byte{0xa0, 0xa1, 0xa2}) }},
+		{"data with capacity", func() []byte { return append(make([]byte, 0, 1024), 0xa0, 0xa1, 0xa2) }},
+		{"data with a byte of capacity", func() []byte { return append(make([]byte, 0, 4), 0xa0, 0xa1, 0xa2) }},
+	}
+
+	// The data that is marshaled for the value is appended to the destination,
+	// whose bytes are kept, and is written into its capacity if it fits.
+	t.Run("wire format", func(t *testing.T) {
+		type test struct {
+			name string
+			v    Encodable
+			want []byte
+		}
+
+		tests := []test{
+			{"pointer receiver", &person{id: 300, name: "ada"}, []byte{0x06, 0xac, 0x02, 0x03, 'a', 'd', 'a'}},
+			{"value receiver", flag(0x2a), []byte{0x01, 0x2a}},
+			{"no fields", empty{}, []byte{0x00}},
+			{"larger than a pooled encoder", raw(seq(maxPooledEncoder)), framed(seq(maxPooledEncoder))},
+		}
+
+		for _, tc := range mockTests() {
+			tests = append(tests, test{"mock data/" + tc.name, tc.mock, tc.frame})
+		}
+
+		for _, tc := range tests {
+			for _, dest := range destinations {
+				t.Run(tc.name+"/"+dest.name, func(t *testing.T) {
+					var (
+						dst  = dest.dst()
+						orig = bytes.Clone(dst)
+						want = wire(orig, tc.want)
+					)
+
+					out, err := Append(dst, tc.v)
+					if err != nil {
+						t.Fatalf("could not append: %v", err)
+					}
+
+					if !bytes.Equal(out, want) {
+						t.Errorf("unexpected data appended:\nwant %x\ngot  %x", want, out)
+					}
+
+					if !bytes.Equal(dst, orig) {
+						t.Errorf("destination was modified:\nwant %x\ngot  %x", orig, dst)
+					}
+
+					// As with append, the destination is extended in place when
+					// it has the capacity and is otherwise copied.
+					fits := cap(dst)-len(dst) >= len(tc.want)
+					if inPlace := cap(dst) > 0 && &out[:1][0] == &dst[:1][0]; inPlace != fits {
+						t.Errorf("expected the destination to be extended in place only if the frame fits (%t), got %t", fits, inPlace)
+					}
+
+					data, err := Marshal(tc.v)
+					if err != nil {
+						t.Fatalf("could not marshal: %v", err)
+					}
+
+					if !bytes.Equal(out[len(orig):], data) {
+						t.Errorf("expected the data that is marshaled to be appended:\nwant %x\ngot  %x", data, out[len(orig):])
+					}
+				})
+			}
+		}
+	})
+
+	// Values are appended one after another to the slice that was returned for
+	// the value before, which is then a stream of frames that can be read.
+	t.Run("sequence", func(t *testing.T) {
+		var (
+			buf   []byte
+			want  []byte
+			err   error
+			tests = mockTests()
+		)
+
+		for _, tc := range tests {
+			if buf, err = Append(buf, tc.mock); err != nil {
+				t.Fatalf("could not append %s: %v", tc.name, err)
+			}
+			want = append(want, tc.frame...)
+		}
+
+		if !bytes.Equal(buf, want) {
+			t.Fatalf("unexpected data appended:\nwant %x\ngot  %x", want, buf)
+		}
+
+		reader := bytes.NewReader(buf)
+		for _, tc := range tests {
+			got := &MockData{order: tc.mock.order}
+			if _, err = ReadFrom(reader, got); err != nil {
+				t.Fatalf("could not read %s: %v", tc.name, err)
+			}
+
+			if !reflect.DeepEqual(got, tc.mock) {
+				t.Errorf("unexpected mock data read for %s:\nwant %+v\ngot  %+v", tc.name, tc.mock, got)
+			}
+		}
+
+		if reader.Len() != 0 {
+			t.Errorf("expected all of the data to be read, got %d bytes left", reader.Len())
+		}
+	})
+
+	// A buffer is reused by appending to it from its start: every value is
+	// written over the one before it without the buffer being allocated again.
+	t.Run("reuse", func(t *testing.T) {
+		buf := make([]byte, 0, 1024)
+		for _, tc := range mockTests() {
+			out, err := Append(buf[:0], tc.mock)
+			if err != nil {
+				t.Fatalf("could not append %s: %v", tc.name, err)
+			}
+
+			if !bytes.Equal(out, tc.frame) {
+				t.Errorf("unexpected data appended for %s:\nwant %x\ngot  %x", tc.name, tc.frame, out)
+			}
+
+			if &out[0] != &buf[:1][0] || cap(out) != cap(buf) {
+				t.Errorf("expected the buffer to be reused for %s, got a buffer of %d bytes", tc.name, cap(out))
+			}
+
+			got := &MockData{order: tc.mock.order}
+			if err = Unmarshal(out, got); err != nil {
+				t.Fatalf("could not unmarshal %s: %v", tc.name, err)
+			}
+
+			if !reflect.DeepEqual(got, tc.mock) {
+				t.Errorf("unexpected mock data unmarshaled for %s:\nwant %+v\ngot  %+v", tc.name, tc.mock, got)
+			}
+		}
+	})
+
+	// Nothing is returned for a value that cannot be encoded and the bytes of
+	// the destination are not modified. The encoder that is pooled is not left
+	// with the destination or with the bytes that were encoded before the error:
+	// the values that are appended and written after it are their frames.
+	t.Run("encode error", func(t *testing.T) {
+		nested, _ := fullMock()
+		nested.order = naturalOrder
+		nested.F14 = &MockData{F13: time.Unix(0, 0), order: naturalOrder}
+
+		next := newMockTest("", shuffledOrder, fullMock, zeroMock)
+
+		tests := []struct {
+			name string
+			v    Encodable
+			want error
+		}{
+			{"first field", &MockData{F13: time.Unix(0, 0), order: []int{13}}, ErrUnrepresentableTime},
+			{"after bytes are encoded", failing{}, errTestEncode},
+			{"nested struct", nested, ErrUnrepresentableTime},
+			{"size too small", sized{Encodable: next.mock, size: len(next.wire) - 1}, ErrSizeMismatch},
+			{"size too large", sized{Encodable: next.mock, size: len(next.wire) + 1}, ErrSizeMismatch},
+			{"size of the destination and the frame", sized{Encodable: next.mock, size: len(next.wire) + 3}, ErrSizeMismatch},
+			{"negative size", sized{Encodable: next.mock, size: -1}, ErrSizeMismatch},
+			{"nothing encoded", &MockData{}, ErrSizeMismatch},
+		}
+
+		for _, tc := range tests {
+			for _, dest := range destinations {
+				t.Run(tc.name+"/"+dest.name, func(t *testing.T) {
+					// An encoder is not always reused, so try more than once.
+					for range 4 {
+						var (
+							dst  = dest.dst()
+							orig = bytes.Clone(dst)
+						)
+
+						out, err := Append(dst, tc.v)
+						if !errors.Is(err, tc.want) {
+							t.Fatalf("unexpected error: want %v, got %v", tc.want, err)
+						}
+
+						if out != nil {
+							t.Fatalf("expected no data to be returned with an error, got %x", out)
+						}
+
+						if !bytes.Equal(dst, orig) {
+							t.Fatalf("destination was modified:\nwant %x\ngot  %x", orig, dst)
+						}
+
+						var w bytes.Buffer
+						if _, err = WriteTo(&w, next.mock); err != nil {
+							t.Fatalf("could not write after an error: %v", err)
+						}
+
+						if !bytes.Equal(w.Bytes(), next.frame) {
+							t.Fatalf("unexpected data written after an error:\nwant %x\ngot  %x", next.frame, w.Bytes())
+						}
+
+						if out, err = Append(dst, next.mock); err != nil {
+							t.Fatalf("could not append after an error: %v", err)
+						}
+
+						if want := wire(orig, next.frame); !bytes.Equal(out, want) {
+							t.Fatalf("unexpected data appended after an error:\nwant %x\ngot  %x", want, out)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// The data that is returned belongs to the caller: it is not the buffer of
+	// the pooled encoder, so it is not modified by the values that are appended,
+	// marshaled and written after it.
+	t.Run("data is not retained", func(t *testing.T) {
+		var (
+			tc    = newMockTest("", naturalOrder, fullMock)
+			other = newMockTest("", reversedOrder, zeroMock, fullMock)
+		)
+
+		for _, dest := range destinations {
+			t.Run(dest.name, func(t *testing.T) {
+				var (
+					dst  = dest.dst()
+					want = wire(dst, tc.frame)
+				)
+
+				out, err := Append(dst, tc.mock)
+				if err != nil {
+					t.Fatalf("could not append: %v", err)
+				}
+
+				for range 4 {
+					if _, err = WriteTo(io.Discard, other.mock); err != nil {
+						t.Fatalf("could not write: %v", err)
+					}
+
+					if _, err = Append(nil, other.mock); err != nil {
+						t.Fatalf("could not append: %v", err)
+					}
+
+					if _, err = Marshal(other.mock); err != nil {
+						t.Fatalf("could not marshal: %v", err)
+					}
+				}
+
+				if !bytes.Equal(out, want) {
+					t.Errorf("data was modified by the values encoded after it:\nwant %x\ngot  %x", want, out)
+				}
+			})
+		}
+	})
+
+	// The encoder is pooled and the value is encoded into the destination, so
+	// nothing is allocated to append a value that is passed as a pointer to a
+	// buffer that has the capacity for it. Without a destination, as a value is
+	// marshaled, the data is the only allocation.
+	t.Run("allocations", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("a sync.Pool drops items at random when the race detector is enabled")
+		}
+
+		tests := []struct {
+			name string
+			v    Encodable
+		}{
+			{"counters", &counters{id: ulid.Make(), term: 7, index: 1 << 40, live: true}},
+			{"person", &person{id: 300, name: "ada"}},
+			{"mock data", newMockTest("", naturalOrder, fullMock, zeroMock).mock},
+			{"typical mock data", benchMock(528, 21, 8)},
+			{"large mock data", benchMock(1024, 42, 12)},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				buf := make([]byte, 0, 8192)
+				reused := testing.AllocsPerRun(100, func() {
+					if _, err := Append(buf[:0], tc.v); err != nil {
+						t.Fatalf("could not append: %v", err)
+					}
+				})
+
+				if reused != 0 {
+					t.Errorf("expected no allocations to append a value to a reused buffer, got %v", reused)
+				}
+
+				appended := testing.AllocsPerRun(100, func() {
+					if _, err := Append(nil, tc.v); err != nil {
+						t.Fatalf("could not append: %v", err)
+					}
+				})
+
+				marshaled := testing.AllocsPerRun(100, func() {
+					if _, err := Marshal(tc.v); err != nil {
+						t.Fatalf("could not marshal: %v", err)
+					}
+				})
+
+				if appended != 1 || marshaled != 1 {
+					t.Errorf("expected one allocation for the data, got %v to append and %v to marshal", appended, marshaled)
+				}
+			})
+		}
+	})
+}
+
+// The errors of the encoding of the fields that are listed, which are decoded by
+// a mock with those fields as its order. Unmarshal and ReadFrom must both return
+// the error for the frame of the encoding, except that ReadFrom returns
+// io.ErrUnexpectedEOF instead of io.EOF.
+var mockDecodeErrors = []struct {
+	name  string
+	order []int
+	data  []byte
+	want  error
+}{
+	{"no fields encoded", []int{1}, nil, io.EOF},
+	{"frame without a length", []int{1}, []byte{0x80}, ErrNoLength},
+	{"frame longer than the data", []int{1}, []byte{0x03, 'a', 'b'}, io.ErrUnexpectedEOF},
+	{"string longer than the data", []int{2}, []byte{0x03, 'a', 'b'}, io.ErrUnexpectedEOF},
+	{"string slice without its last string", []int{3}, []byte{0x02, 0x01, 'a'}, io.EOF},
+	{"byte without data", []int{6, 4}, []byte{0x07}, io.EOF},
+	{"invalid bool", []int{5}, []byte{0x02}, ErrParseBoolean},
+	{"unterminated uint32", []int{7}, []byte{0xff}, ErrParseVarInt},
+	{"uint32 over 32 bits", []int{7}, []byte{0x80, 0x80, 0x80, 0x80, 0x10}, ErrParseVarInt},
+	{"unterminated uint64", []int{8}, []byte{0xff, 0xff}, ErrParseVarInt},
+	{"unterminated int64", []int{9}, []byte{0xff, 0xff, 0xff}, ErrParseVarInt},
+	{"short fixed bytes", []int{10}, seq(63), io.ErrUnexpectedEOF},
+	{"short ulid", []int{11}, seq(15), io.ErrUnexpectedEOF},
+	{"short uuid", []int{12}, seq(15), io.ErrUnexpectedEOF},
+	{"unterminated time", []int{13}, []byte{0x80}, ErrParseVarInt},
+	{"invalid struct marker", []int{14}, []byte{0x02}, ErrParseBoolean},
+	{"nested struct", []int{5, 14}, []byte{0x01, 0x01, 0x02}, ErrParseBoolean},
+	{"after fields are decoded", []int{4, 2, 5}, []byte{0x7f, 0x01, 'a', 0x02}, ErrParseBoolean},
+	{"byte after the last field", []int{4, 5}, []byte{0x7f, 0x01, 0x00}, ErrTrailingData},
+	{"byte after a nil struct", []int{14}, []byte{0x00, 0x00}, ErrTrailingData},
+	{"data without fields to decode", nil, []byte{0x00}, ErrTrailingData},
 }
 
 func TestUnmarshal(t *testing.T) {
@@ -480,7 +994,7 @@ func TestUnmarshal(t *testing.T) {
 		for _, tc := range mockTests() {
 			t.Run(tc.name, func(t *testing.T) {
 				got := &MockData{order: tc.mock.order}
-				if err := Unmarshal(tc.wire, got); err != nil {
+				if err := Unmarshal(tc.frame, got); err != nil {
 					t.Fatalf("could not unmarshal: %v", err)
 				}
 
@@ -489,43 +1003,75 @@ func TestUnmarshal(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("no fields", func(t *testing.T) {
+			if err := Unmarshal([]byte{0x00}, empty{}); err != nil {
+				t.Errorf("could not unmarshal: %v", err)
+			}
+		})
+
+		// The size need not be encoded in as few bytes as the encoder writes.
+		t.Run("size longer than it needs to be", func(t *testing.T) {
+			got := &person{}
+			if err := Unmarshal([]byte{0x84, 0x80, 0x00, 0x07, 0x02, 'a', 'b'}, got); err != nil {
+				t.Fatalf("could not unmarshal: %v", err)
+			}
+
+			if want := (person{id: 7, name: "ab"}); *got != want {
+				t.Errorf("unexpected person unmarshaled: want %+v, got %+v", want, *got)
+			}
+		})
 	})
 
-	// The mock decodes only the fields in its order, so the data of each test
-	// is the encoding of the fields that are listed.
-	t.Run("decode error", func(t *testing.T) {
+	// The size of the frame must be exactly the number of bytes that follow it.
+	t.Run("size error", func(t *testing.T) {
 		tests := []struct {
-			name  string
-			order []int
-			data  []byte
-			want  error
+			name string
+			data []byte
+			want error
 		}{
-			{"no data", []int{1}, nil, io.EOF},
-			{"frame without a length", []int{1}, []byte{0x80}, ErrNoLength},
-			{"frame longer than the data", []int{1}, []byte{0x03, 'a', 'b'}, io.ErrUnexpectedEOF},
-			{"string longer than the data", []int{2}, []byte{0x03, 'a', 'b'}, io.ErrUnexpectedEOF},
-			{"string slice without its last string", []int{3}, []byte{0x02, 0x01, 'a'}, io.EOF},
-			{"byte without data", []int{6, 4}, []byte{0x07}, io.EOF},
-			{"invalid bool", []int{5}, []byte{0x02}, ErrParseBoolean},
-			{"unterminated uint32", []int{7}, []byte{0xff}, ErrParseVarInt},
-			{"uint32 over 32 bits", []int{7}, []byte{0x80, 0x80, 0x80, 0x80, 0x10}, ErrParseVarInt},
-			{"unterminated uint64", []int{8}, []byte{0xff, 0xff}, ErrParseVarInt},
-			{"unterminated int64", []int{9}, []byte{0xff, 0xff, 0xff}, ErrParseVarInt},
-			{"short fixed bytes", []int{10}, seq(63), io.ErrUnexpectedEOF},
-			{"short ulid", []int{11}, seq(15), io.ErrUnexpectedEOF},
-			{"short uuid", []int{12}, seq(15), io.ErrUnexpectedEOF},
-			{"unterminated time", []int{13}, []byte{0x80}, ErrParseVarInt},
-			{"invalid struct marker", []int{14}, []byte{0x02}, ErrParseBoolean},
-			{"nested struct", []int{5, 14}, []byte{0x01, 0x01, 0x02}, ErrParseBoolean},
-			{"after fields are decoded", []int{4, 2, 5}, []byte{0x7f, 0x01, 'a', 0x02}, ErrParseBoolean},
-			{"byte after the last field", []int{4, 5}, []byte{0x7f, 0x01, 0x00}, ErrTrailingData},
-			{"byte after a nil struct", []int{14}, []byte{0x00, 0x00}, ErrTrailingData},
-			{"data without fields to decode", nil, []byte{0x00}, ErrTrailingData},
+			{"no data", nil, io.EOF},
+			{"unterminated size", []byte{0x80}, ErrParseVarInt},
+			{"unterminated size of nine bytes", fill(0xff, 9), ErrParseVarInt},
+			{"size over 64 bits", wire(fill(0xff, 9), []byte{0x02, 0x7f}), ErrParseVarInt},
+			{"size of eleven bytes", wire(fill(0x80, 10), []byte{0x01, 0x7f}), ErrParseVarInt},
+			{"size without data", []byte{0x01}, io.ErrUnexpectedEOF},
+			{"one byte longer than the data", []byte{0x02, 0x7f}, io.ErrUnexpectedEOF},
+			{"one byte shorter than the data", []byte{0x01, 0x7f, 0x7f}, ErrTrailingData},
+			{"zero with data", []byte{0x00, 0x7f}, ErrTrailingData},
+
+			// Sizes that are negative or truncated when they are converted to an
+			// int must not be mistaken for the length of the data.
+			{"max int64", wire(fill(0xff, 8), []byte{0x7f, 0x7f}), io.ErrUnexpectedEOF},
+			{"max int64 plus one", wire(fill(0x80, 9), []byte{0x01, 0x7f}), io.ErrUnexpectedEOF},
+			{"max uint64", wire(fill(0xff, 9), []byte{0x01, 0x7f}), io.ErrUnexpectedEOF},
+			{"max uint32 plus two", []byte{0x81, 0x80, 0x80, 0x80, 0x10, 0x7f}, io.ErrUnexpectedEOF},
+			{"max uint64 for no data", wire(fill(0xff, 9), []byte{0x01}), io.ErrUnexpectedEOF},
 		}
 
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				err := Unmarshal(slices.Clip(tc.data), &MockData{order: tc.order})
+				// The mock decodes the byte that follows the size in these tests.
+				mock := &MockData{order: []int{4}}
+				err := Unmarshal(slices.Clip(tc.data), mock)
+				if !errors.Is(err, tc.want) {
+					t.Errorf("unexpected error: want %v, got %v", tc.want, err)
+				}
+
+				// The size is checked before any of the frame is decoded.
+				if mock.F4 != 0 {
+					t.Errorf("expected nothing to be decoded, got %#x", mock.F4)
+				}
+			})
+		}
+	})
+
+	// The mock decodes only the fields in its order, so the data of each test
+	// is the frame of the encoding of the fields that are listed.
+	t.Run("decode error", func(t *testing.T) {
+		for _, tc := range mockDecodeErrors {
+			t.Run(tc.name, func(t *testing.T) {
+				err := Unmarshal(slices.Clip(framed(tc.data)), &MockData{order: tc.order})
 				if !errors.Is(err, tc.want) {
 					t.Errorf("unexpected error: want %v, got %v", tc.want, err)
 				}
@@ -533,17 +1079,42 @@ func TestUnmarshal(t *testing.T) {
 		}
 	})
 
-	// Every prefix of an encoding is missing data that the mock decodes, so
-	// unmarshaling it must be an error and never a panic or a partial success.
+	// Every prefix of a frame is missing data, so unmarshaling it must be an
+	// error and never a panic or a partial success: there is no data, the size
+	// is unterminated, or the size is longer than the data that follows it.
 	t.Run("truncated", func(t *testing.T) {
+		for _, tc := range mockTests() {
+			t.Run(tc.name, func(t *testing.T) {
+				header := len(tc.frame) - len(tc.wire)
+				for n := range len(tc.frame) {
+					want := io.ErrUnexpectedEOF
+					switch {
+					case n == 0:
+						want = io.EOF
+					case n < header:
+						want = ErrParseVarInt
+					}
+
+					// The capacity is limited to the prefix so that reading past
+					// the end of it panics instead of reading the rest of the data.
+					err := Unmarshal(tc.frame[:n:n], &MockData{order: tc.mock.order})
+					if !errors.Is(err, want) {
+						t.Errorf("expected %v for the first %d of %d bytes, got %v", want, n, len(tc.frame), err)
+					}
+				}
+			})
+		}
+	})
+
+	// The frame of every prefix of an encoding is the size that it says it is
+	// but is missing data that the mock decodes, which must also be an error.
+	t.Run("truncated encoding", func(t *testing.T) {
 		truncated := []error{io.EOF, io.ErrUnexpectedEOF, ErrNoLength, ErrParseVarInt}
 
 		for _, tc := range mockTests() {
 			t.Run(tc.name, func(t *testing.T) {
 				for n := range len(tc.wire) {
-					// The capacity is limited to the prefix so that reading past
-					// the end of it panics instead of reading the rest of the data.
-					err := Unmarshal(tc.wire[:n:n], &MockData{order: tc.mock.order})
+					err := Unmarshal(slices.Clip(framed(tc.wire[:n])), &MockData{order: tc.mock.order})
 
 					if !slices.ContainsFunc(truncated, func(target error) bool { return errors.Is(err, target) }) {
 						t.Errorf("expected an error for the first %d of %d bytes, got %v", n, len(tc.wire), err)
@@ -553,14 +1124,21 @@ func TestUnmarshal(t *testing.T) {
 		}
 	})
 
-	// The data must be exactly one encoding: bytes that follow it are an error
-	// and are not ignored, even when they are an encoding themselves.
+	// The data must be exactly one frame of exactly one encoding: bytes that
+	// follow the frame or the encoding inside of it are an error and are not
+	// ignored, even when they are a frame or an encoding themselves.
 	t.Run("trailing data", func(t *testing.T) {
 		for _, tc := range mockTests() {
 			t.Run(tc.name, func(t *testing.T) {
-				for _, trailing := range [][]byte{{0x00}, {0xff}, seq(300), tc.wire} {
-					data := wire(tc.wire, trailing)
+				for _, trailing := range [][]byte{{0x00}, {0xff}, seq(300), tc.wire, tc.frame} {
+					data := wire(tc.frame, trailing)
 					err := Unmarshal(data, &MockData{order: tc.mock.order})
+					if !errors.Is(err, ErrTrailingData) {
+						t.Errorf("expected ErrTrailingData for %d bytes after the frame, got %v", len(trailing), err)
+					}
+
+					data = framed(wire(tc.wire, trailing))
+					err = Unmarshal(data, &MockData{order: tc.mock.order})
 					if !errors.Is(err, ErrTrailingData) {
 						t.Errorf("expected ErrTrailingData for %d bytes after the encoding, got %v", len(trailing), err)
 					}
@@ -574,14 +1152,14 @@ func TestUnmarshal(t *testing.T) {
 	t.Run("data is not retained", func(t *testing.T) {
 		for _, tc := range mockTests() {
 			t.Run(tc.name, func(t *testing.T) {
-				data := bytes.Clone(tc.wire)
+				data := bytes.Clone(tc.frame)
 				got := &MockData{order: tc.mock.order}
 				if err := Unmarshal(data, got); err != nil {
 					t.Fatalf("could not unmarshal: %v", err)
 				}
 
-				if !bytes.Equal(data, tc.wire) {
-					t.Errorf("data was modified by unmarshal:\nwant %x\ngot  %x", tc.wire, data)
+				if !bytes.Equal(data, tc.frame) {
+					t.Errorf("data was modified by unmarshal:\nwant %x\ngot  %x", tc.frame, data)
 				}
 
 				for i := range data {
@@ -597,7 +1175,7 @@ func TestUnmarshal(t *testing.T) {
 }
 
 // Random mock data structs, whose fields are encoded in a random order, must be
-// marshaled to exactly Size() bytes and unmarshaled as the same struct.
+// marshaled to a frame of exactly Size() bytes and unmarshaled as the same struct.
 func TestMarshalUnmarshal(t *testing.T) {
 	for range 256 {
 		want := randomMockData()
@@ -607,8 +1185,8 @@ func TestMarshalUnmarshal(t *testing.T) {
 			t.Fatalf("could not marshal %+v: %v", want, err)
 		}
 
-		if size := want.Size(); size != len(data) {
-			t.Fatalf("expected Size() to be the %d bytes marshaled, got %d for %+v", len(data), size, want)
+		if size := want.Size(); wantUvarintLen(uint64(size))+size != len(data) {
+			t.Fatalf("expected %d bytes to be the frame of the Size() bytes marshaled, got a size of %d for %+v", len(data), size, want)
 		}
 
 		got := &MockData{order: want.order}
@@ -625,10 +1203,15 @@ func TestMarshalUnmarshal(t *testing.T) {
 // Unmarshals the data into a mock data struct whose fields are in an order that
 // is chosen by the seed. Data that is malformed must return an error without a
 // panic, and no data may be modified. Data that is unmarshaled must not be
-// unmarshaled when a byte follows it, and must be marshaled again to exactly
-// Size() bytes that are unmarshaled as the same mock data struct; those bytes
-// may differ from the data, which need not be encoded as the encoder writes it
-// (a varint may be longer than it needs to be).
+// unmarshaled when a byte follows it, and must be marshaled again to a frame of
+// exactly Size() bytes that is unmarshaled as the same mock data struct; those
+// bytes may differ from the data, which need not be encoded as the encoder
+// writes it (a varint may be longer than it needs to be).
+//
+// Reading the data from a reader must agree with unmarshaling it: data that is
+// unmarshaled is read as the same mock data struct, and data that is read is
+// either unmarshaled or is a frame that is followed by more data, which is not
+// read. A frame is never read in proportion to a size that it does not have.
 func FuzzMarshalUnmarshal(f *testing.F) {
 	// The fixed mocks, each encoded in the order of a different seed, and the
 	// first half of each encoding.
@@ -668,6 +1251,34 @@ func FuzzMarshalUnmarshal(f *testing.F) {
 			t.Fatalf("data was modified by unmarshal:\nwant %x\ngot  %x", orig, data)
 		}
 
+		var (
+			reader  = &meteredReader{r: bytes.NewReader(orig)}
+			read    = &MockData{order: order}
+			n, rerr = ReadFrom(reader, read)
+		)
+
+		if n != int64(reader.read) || reader.overread {
+			t.Fatalf("expected %d bytes read in chunks of the data received, got %d with a read of %d bytes", reader.read, n, reader.largest)
+		}
+
+		switch {
+		case err == nil:
+			if rerr != nil || n != int64(len(orig)) || !reflect.DeepEqual(read, mock) {
+				t.Fatalf("data %x was unmarshaled but not read (%d bytes, %v):\nwant %+v\ngot  %+v", orig, n, rerr, mock, read)
+			}
+		case rerr == nil:
+			// The frame was read without the data that follows it.
+			if !errors.Is(err, ErrTrailingData) || n >= int64(len(orig)) {
+				t.Fatalf("data %x was read (%d bytes) but not unmarshaled: %v", orig, n, err)
+			}
+
+			if err = Unmarshal(orig[:n:n], &MockData{order: order}); err != nil {
+				t.Fatalf("frame %x was read but not unmarshaled: %v", orig[:n], err)
+			}
+		case rerr == io.EOF && len(orig) > 0:
+			t.Fatalf("unexpected io.EOF after %d bytes were read from %x", n, orig)
+		}
+
 		if err != nil {
 			return
 		}
@@ -682,8 +1293,8 @@ func FuzzMarshalUnmarshal(f *testing.F) {
 			t.Fatalf("could not marshal the mock data unmarshaled from %x: %v", data, err)
 		}
 
-		if size := mock.Size(); size != len(out) {
-			t.Fatalf("expected Size() to be the %d bytes marshaled, got %d", len(out), size)
+		if size := mock.Size(); wantUvarintLen(uint64(size))+size != len(out) {
+			t.Fatalf("expected %d bytes to be the frame of the Size() bytes marshaled, got a size of %d", len(out), size)
 		}
 
 		got := &MockData{order: order}
@@ -694,6 +1305,764 @@ func FuzzMarshalUnmarshal(f *testing.F) {
 		if !reflect.DeepEqual(got, mock) {
 			t.Fatalf("unexpected mock data unmarshaled from %x:\nwant %+v\ngot  %+v", out, mock, got)
 		}
+	})
+}
+
+//============================================================================
+// Test Writing and Reading Frames
+//============================================================================
+
+func TestWriteTo(t *testing.T) {
+	// The bytes written are the bytes that are marshaled: the size of the encoding
+	// and then the encoding, in a single call to Write.
+	t.Run("wire format", func(t *testing.T) {
+		type test struct {
+			name string
+			v    Encodable
+			want []byte
+		}
+
+		tests := []test{
+			{"pointer receiver", &person{id: 300, name: "ada"}, []byte{0x06, 0xac, 0x02, 0x03, 'a', 'd', 'a'}},
+			{"value receiver", flag(0x2a), []byte{0x01, 0x2a}},
+			{"slice", blob("ab"), []byte{0x03, 0x02, 'a', 'b'}},
+			{"no fields", empty{}, []byte{0x00}},
+			{"largest size of one byte", raw(seq(127)), wire([]byte{0x7f}, seq(127))},
+			{"smallest size of two bytes", raw(seq(128)), wire([]byte{0x80, 0x01}, seq(128))},
+			{"largest pooled encoder", raw(seq(maxPooledEncoder - 3)), framed(seq(maxPooledEncoder - 3))},
+			{"larger than a pooled encoder", raw(seq(maxPooledEncoder)), framed(seq(maxPooledEncoder))},
+			{"many times a pooled encoder", raw(seq(1 << 20)), framed(seq(1 << 20))},
+		}
+
+		for _, tc := range mockTests() {
+			tests = append(tests, test{"mock data/" + tc.name, tc.mock, tc.frame})
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				// Write twice: the second value is written by a reused encoder.
+				for range 2 {
+					w := &failWriter{limit: math.MaxInt}
+					n, err := WriteTo(w, tc.v)
+					if err != nil {
+						t.Fatalf("could not write: %v", err)
+					}
+
+					if n != int64(len(tc.want)) {
+						t.Errorf("unexpected number of bytes written: want %d, got %d", len(tc.want), n)
+					}
+
+					if !bytes.Equal(w.buf.Bytes(), tc.want) {
+						t.Errorf("unexpected data written:\nwant %x\ngot  %x", tc.want, w.buf.Bytes())
+					}
+
+					if w.calls != 1 {
+						t.Errorf("expected the frame to be written in one call to Write, got %d", w.calls)
+					}
+				}
+
+				data, err := Marshal(tc.v)
+				if err != nil {
+					t.Fatalf("could not marshal: %v", err)
+				}
+
+				if !bytes.Equal(data, tc.want) {
+					t.Errorf("unexpected data marshaled:\nwant %x\ngot  %x", tc.want, data)
+				}
+			})
+		}
+	})
+
+	// Values that are written one after another are the frames of each of them:
+	// nothing of a value is left in the encoder for the next one.
+	t.Run("sequence", func(t *testing.T) {
+		var (
+			buf  bytes.Buffer
+			want []byte
+		)
+
+		for range 3 {
+			for _, tc := range mockTests() {
+				n, err := WriteTo(&buf, tc.mock)
+				if err != nil {
+					t.Fatalf("could not write %s: %v", tc.name, err)
+				}
+
+				if n != int64(len(tc.frame)) {
+					t.Errorf("unexpected number of bytes written for %s: want %d, got %d", tc.name, len(tc.frame), n)
+				}
+				want = append(want, tc.frame...)
+			}
+		}
+
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Errorf("unexpected data written:\nwant %x\ngot  %x", want, buf.Bytes())
+		}
+	})
+
+	// Nothing is written for a value that cannot be encoded, and the bytes that
+	// were encoded before the error are not written with the next value, which
+	// is encoded by the same encoder.
+	t.Run("encode error", func(t *testing.T) {
+		nested, _ := fullMock()
+		nested.order = naturalOrder
+		nested.F14 = &MockData{F13: time.Unix(0, 0), order: naturalOrder}
+
+		next := newMockTest("", shuffledOrder, fullMock, zeroMock)
+
+		tests := []struct {
+			name string
+			v    Encodable
+			want error
+		}{
+			{"first field", &MockData{F13: time.Unix(0, 0), order: []int{13}}, ErrUnrepresentableTime},
+			{"after bytes are encoded", failing{}, errTestEncode},
+			{"nested struct", nested, ErrUnrepresentableTime},
+			{"size too small", sized{Encodable: next.mock, size: len(next.wire) - 1}, ErrSizeMismatch},
+			{"size too large", sized{Encodable: next.mock, size: len(next.wire) + 1}, ErrSizeMismatch},
+			{"negative size", sized{Encodable: next.mock, size: -1}, ErrSizeMismatch},
+			{"nothing encoded", &MockData{}, ErrSizeMismatch},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				// An encoder is not always reused, so try more than once.
+				for range 8 {
+					w := &failWriter{limit: math.MaxInt}
+					n, err := WriteTo(w, tc.v)
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("unexpected error: want %v, got %v", tc.want, err)
+					}
+
+					if n != 0 || w.calls != 0 {
+						t.Fatalf("expected nothing to be written with an error, got %d bytes in %d writes: %x", n, w.calls, w.buf.Bytes())
+					}
+
+					if n, err = WriteTo(w, next.mock); err != nil {
+						t.Fatalf("could not write after an error: %v", err)
+					}
+
+					if n != int64(len(next.frame)) || !bytes.Equal(w.buf.Bytes(), next.frame) {
+						t.Fatalf("unexpected data written after an error (%d bytes):\nwant %x\ngot  %x", n, next.frame, w.buf.Bytes())
+					}
+				}
+			})
+		}
+	})
+
+	// The error of the writer is returned with the number of bytes that it wrote.
+	t.Run("write error", func(t *testing.T) {
+		tc := newMockTest("", naturalOrder, fullMock)
+		for _, limit := range []int{0, 1, 2, len(tc.frame) / 2, len(tc.frame) - 1} {
+			t.Run(fmt.Sprintf("after=%d", limit), func(t *testing.T) {
+				w := &failWriter{limit: limit}
+				n, err := WriteTo(w, tc.mock)
+				if !errors.Is(err, errTestWrite) {
+					t.Errorf("unexpected error: want %v, got %v", errTestWrite, err)
+				}
+
+				if n != int64(limit) {
+					t.Errorf("unexpected number of bytes written: want %d, got %d", limit, n)
+				}
+
+				if !bytes.Equal(w.buf.Bytes(), tc.frame[:limit]) {
+					t.Errorf("unexpected data written:\nwant %x\ngot  %x", tc.frame[:limit], w.buf.Bytes())
+				}
+
+				// The frame is not written again by the next value.
+				var buf bytes.Buffer
+				if _, err = WriteTo(&buf, tc.mock); err != nil {
+					t.Fatalf("could not write after an error: %v", err)
+				}
+
+				if !bytes.Equal(buf.Bytes(), tc.frame) {
+					t.Errorf("unexpected data written after an error:\nwant %x\ngot  %x", tc.frame, buf.Bytes())
+				}
+			})
+		}
+	})
+
+	// A writer must return an error when it writes fewer bytes than it is given,
+	// but one that does not must not make it appear that the frame was written.
+	t.Run("short write", func(t *testing.T) {
+		tc := newMockTest("", naturalOrder, fullMock)
+		for _, wrote := range []int{0, 1, 2, len(tc.frame) / 2, len(tc.frame) - 1} {
+			t.Run(fmt.Sprintf("wrote=%d", wrote), func(t *testing.T) {
+				w := &shortWriter{limit: wrote}
+				n, err := WriteTo(w, tc.mock)
+				if err != io.ErrShortWrite {
+					t.Errorf("unexpected error: want %v, got %v", io.ErrShortWrite, err)
+				}
+
+				if n != int64(wrote) {
+					t.Errorf("unexpected number of bytes written: want %d, got %d", wrote, n)
+				}
+
+				if !bytes.Equal(w.buf.Bytes(), tc.frame[:wrote]) {
+					t.Errorf("unexpected data written:\nwant %x\ngot  %x", tc.frame[:wrote], w.buf.Bytes())
+				}
+			})
+		}
+
+		// A writer that writes all of the frame is not a short write, and the
+		// error of a writer that returns one is not replaced.
+		t.Run("wrote all", func(t *testing.T) {
+			w := &shortWriter{limit: len(tc.frame)}
+			if n, err := WriteTo(w, tc.mock); n != int64(len(tc.frame)) || err != nil {
+				t.Errorf("expected %d bytes to be written, got %d (%v)", len(tc.frame), n, err)
+			}
+		})
+
+		t.Run("write error", func(t *testing.T) {
+			w := &failWriter{limit: 1}
+			if n, err := WriteTo(w, tc.mock); n != 1 || !errors.Is(err, errTestWrite) || errors.Is(err, io.ErrShortWrite) {
+				t.Errorf("expected the error of the writer after one byte, got %d bytes (%v)", n, err)
+			}
+		})
+	})
+
+	// The value is encoded by a pooled encoder, so nothing is allocated to write
+	// a value that is passed as a pointer once an encoder has grown to its size.
+	t.Run("does not allocate", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("a sync.Pool drops items at random when the race detector is enabled")
+		}
+
+		tests := []struct {
+			name string
+			v    Encodable
+		}{
+			{"counters", &counters{id: ulid.Make(), term: 7, index: 1 << 40, live: true}},
+			{"person", &person{id: 300, name: "ada"}},
+			{"mock data", newMockTest("", naturalOrder, fullMock, zeroMock).mock},
+			{"typical mock data", benchMock(528, 21, 8)},
+			{"large mock data", benchMock(1024, 42, 12)},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				allocs := testing.AllocsPerRun(100, func() {
+					if _, err := WriteTo(io.Discard, tc.v); err != nil {
+						t.Fatalf("could not write: %v", err)
+					}
+				})
+
+				if allocs != 0 {
+					t.Errorf("expected no allocations to write a value, got %v", allocs)
+				}
+			})
+		}
+	})
+}
+
+func TestReadFrom(t *testing.T) {
+	readers := testReaders
+
+	t.Run("wire format", func(t *testing.T) {
+		for _, tc := range mockTests() {
+			for _, reader := range readers {
+				t.Run(tc.name+"/"+reader.name, func(t *testing.T) {
+					got := &MockData{order: tc.mock.order}
+					n, err := ReadFrom(reader.wrap(bytes.NewReader(tc.frame)), got)
+					if err != nil {
+						t.Fatalf("could not read: %v", err)
+					}
+
+					if n != int64(len(tc.frame)) {
+						t.Errorf("unexpected number of bytes read: want %d, got %d", len(tc.frame), n)
+					}
+
+					if !reflect.DeepEqual(got, tc.mock) {
+						t.Errorf("unexpected mock data read:\nwant %+v\ngot  %+v", tc.mock, got)
+					}
+				})
+			}
+		}
+
+		t.Run("no fields", func(t *testing.T) {
+			n, err := ReadFrom(bytes.NewReader([]byte{0x00}), empty{})
+			if n != 1 || err != nil {
+				t.Errorf("expected one byte to be read, got %d (%v)", n, err)
+			}
+		})
+
+		// The size need not be encoded in as few bytes as the encoder writes.
+		t.Run("size longer than it needs to be", func(t *testing.T) {
+			got := &person{}
+			n, err := ReadFrom(bytes.NewReader([]byte{0x84, 0x80, 0x00, 0x07, 0x02, 'a', 'b'}), got)
+			if n != 7 || err != nil {
+				t.Fatalf("expected 7 bytes to be read, got %d (%v)", n, err)
+			}
+
+			if want := (person{id: 7, name: "ab"}); *got != want {
+				t.Errorf("unexpected person read: want %+v, got %+v", want, *got)
+			}
+		})
+	})
+
+	// Frames are read one after another from the same reader: only the bytes of
+	// a frame are read, however many bytes follow it, and io.EOF is returned
+	// without reading anything once there are no more frames.
+	t.Run("sequence", func(t *testing.T) {
+		var (
+			data  []byte
+			tests = mockTests()
+		)
+
+		for _, tc := range tests {
+			data = append(data, tc.frame...)
+		}
+
+		reader := &meteredReader{r: bytes.NewReader(data)}
+		for _, tc := range tests {
+			var (
+				before = reader.read
+				got    = &MockData{order: tc.mock.order}
+			)
+
+			n, err := ReadFrom(reader, got)
+			if err != nil {
+				t.Fatalf("could not read %s: %v", tc.name, err)
+			}
+
+			if n != int64(len(tc.frame)) || reader.read-before != len(tc.frame) {
+				t.Errorf("expected the %d bytes of the frame of %s to be read, got %d of %d bytes read", len(tc.frame), tc.name, n, reader.read-before)
+			}
+
+			if !reflect.DeepEqual(got, tc.mock) {
+				t.Errorf("unexpected mock data read for %s:\nwant %+v\ngot  %+v", tc.name, tc.mock, got)
+			}
+		}
+
+		for range 2 {
+			if n, err := ReadFrom(reader, &MockData{order: naturalOrder}); n != 0 || err != io.EOF {
+				t.Errorf("expected io.EOF without any bytes read after the last frame, got %d bytes (%v)", n, err)
+			}
+		}
+	})
+
+	// The errors of the size of a frame are returned with the number of bytes that
+	// were read to find them, before any of the value is decoded. How a frame is
+	// read is tested with the frame reader in frame_test.go.
+	t.Run("size error", func(t *testing.T) {
+		for _, tc := range frameSizeErrors {
+			for _, reader := range readers[:3] {
+				t.Run(tc.name+"/"+reader.name, func(t *testing.T) {
+					// The mock decodes the byte that follows the size in these tests.
+					mock := &MockData{order: []int{4}}
+					n, err := ReadFrom(reader.wrap(bytes.NewReader(tc.data)), mock)
+					if !errors.Is(err, tc.want) {
+						t.Errorf("unexpected error: want %v, got %v", tc.want, err)
+					}
+
+					if n != tc.read {
+						t.Errorf("unexpected number of bytes read: want %d, got %d", tc.read, n)
+					}
+
+					if mock.F4 != 0 {
+						t.Errorf("expected nothing to be decoded, got %#x", mock.F4)
+					}
+				})
+			}
+		}
+	})
+
+	// The frame of every prefix of an encoding is the size that it says it is but
+	// is missing data that the mock decodes. All of the frame is read whatever
+	// the error is, so the frame that follows it can still be read, and the error
+	// is never io.EOF because the reader has not ended.
+	t.Run("decode error", func(t *testing.T) {
+		var (
+			next      = &person{id: 300, name: "ada"}
+			nextFrame = []byte{0x06, 0xac, 0x02, 0x03, 'a', 'd', 'a'}
+		)
+
+		check := func(t *testing.T, r *bytes.Reader, frame []byte, v Decodable, want error) {
+			t.Helper()
+
+			if want == io.EOF {
+				want = io.ErrUnexpectedEOF
+			}
+
+			n, err := ReadFrom(r, v)
+			if !errors.Is(err, want) || err == io.EOF {
+				t.Errorf("unexpected error: want %v, got %v", want, err)
+			}
+
+			if n != int64(len(frame)) {
+				t.Errorf("unexpected number of bytes read: want %d, got %d", len(frame), n)
+			}
+
+			got := &person{}
+			if _, err = ReadFrom(r, got); err != nil {
+				t.Fatalf("could not read the frame after an error: %v", err)
+			}
+
+			if *got != *next {
+				t.Errorf("unexpected person read after an error: want %+v, got %+v", *next, *got)
+			}
+		}
+
+		for _, tc := range mockDecodeErrors {
+			t.Run(tc.name, func(t *testing.T) {
+				frame := framed(tc.data)
+				check(t, bytes.NewReader(wire(frame, nextFrame)), frame, &MockData{order: tc.order}, tc.want)
+			})
+		}
+
+		t.Run("error of the value", func(t *testing.T) {
+			frame := framed([]byte{0x7f, 0x7f})
+			check(t, bytes.NewReader(wire(frame, nextFrame)), frame, rejecting{}, errTestDecode)
+		})
+
+		t.Run("truncated encoding", func(t *testing.T) {
+			truncated := []error{io.ErrUnexpectedEOF, ErrNoLength, ErrParseVarInt}
+
+			for _, tc := range mockTests() {
+				for n := range len(tc.wire) {
+					frame := framed(tc.wire[:n])
+					read, err := ReadFrom(bytes.NewReader(frame), &MockData{order: tc.mock.order})
+
+					if !slices.ContainsFunc(truncated, func(target error) bool { return errors.Is(err, target) }) {
+						t.Errorf("expected an error for the first %d of %d bytes of %s, got %v", n, len(tc.wire), tc.name, err)
+					}
+
+					if read != int64(len(frame)) {
+						t.Errorf("unexpected number of bytes read for the first %d bytes of %s: want %d, got %d", n, tc.name, len(frame), read)
+					}
+				}
+			}
+		})
+
+		t.Run("trailing data", func(t *testing.T) {
+			for _, tc := range mockTests() {
+				for _, trailing := range [][]byte{{0x00}, {0xff}, seq(300), tc.wire, tc.frame} {
+					frame := framed(wire(tc.wire, trailing))
+					check(t, bytes.NewReader(wire(frame, nextFrame)), frame, &MockData{order: tc.mock.order}, ErrTrailingData)
+				}
+			}
+		})
+	})
+
+	// Every prefix of a frame is missing data: the reader ends before the frame
+	// does, which is only io.EOF when it ends before the frame begins.
+	t.Run("truncated", func(t *testing.T) {
+		for _, tc := range mockTests() {
+			for _, reader := range readers {
+				t.Run(tc.name+"/"+reader.name, func(t *testing.T) {
+					for n := range len(tc.frame) {
+						want := io.ErrUnexpectedEOF
+						if n == 0 {
+							want = io.EOF
+						}
+
+						read, err := ReadFrom(reader.wrap(bytes.NewReader(tc.frame[:n:n])), &MockData{order: tc.mock.order})
+						if err != want {
+							t.Errorf("expected %v for the first %d of %d bytes, got %v", want, n, len(tc.frame), err)
+						}
+
+						if read != int64(n) {
+							t.Errorf("unexpected number of bytes read for the first %d bytes: want %d, got %d", n, n, read)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// The error of the reader is returned with the number of bytes that were
+	// read before it, wherever in the frame it is returned.
+	t.Run("read error", func(t *testing.T) {
+		tc := newMockTest("", naturalOrder, fullMock)
+		header := len(tc.frame) - len(tc.wire)
+
+		for _, after := range []int{0, 1, header, header + 1, len(tc.frame) / 2, len(tc.frame) - 1} {
+			t.Run(fmt.Sprintf("after=%d", after), func(t *testing.T) {
+				reader := io.MultiReader(bytes.NewReader(tc.frame[:after]), iotest.ErrReader(errTestRead))
+				n, err := ReadFrom(reader, &MockData{order: tc.mock.order})
+				if !errors.Is(err, errTestRead) {
+					t.Errorf("unexpected error: want %v, got %v", errTestRead, err)
+				}
+
+				if n != int64(after) {
+					t.Errorf("unexpected number of bytes read: want %d, got %d", after, n)
+				}
+			})
+		}
+	})
+
+	// The read buffer is reused by the next frame that is read, so what is read
+	// must not refer to it: neither the fixed bytes nor the frames of a value are
+	// modified by the frames that are read after it.
+	t.Run("data is not retained", func(t *testing.T) {
+		t.Run("packet", func(t *testing.T) {
+			var (
+				want  = &packet{head: []byte{0x01, 0x02, 0x03, 0x04}, body: seq(300)}
+				other = &packet{head: fill(0xff, 4), body: fill(0xff, 300)}
+				buf   bytes.Buffer
+			)
+
+			for _, p := range []*packet{want, other, other, other} {
+				if _, err := WriteTo(&buf, p); err != nil {
+					t.Fatalf("could not write: %v", err)
+				}
+			}
+
+			got := &packet{}
+			if _, err := ReadFrom(&buf, got); err != nil {
+				t.Fatalf("could not read: %v", err)
+			}
+
+			for buf.Len() > 0 {
+				if _, err := ReadFrom(&buf, &packet{}); err != nil {
+					t.Fatalf("could not read: %v", err)
+				}
+			}
+
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("packet was modified by reading the frames after it:\nwant %+v\ngot  %+v", want, got)
+			}
+		})
+
+		for _, tc := range mockTests() {
+			t.Run(tc.name, func(t *testing.T) {
+				got := &MockData{order: tc.mock.order}
+				if _, err := ReadFrom(bytes.NewReader(tc.frame), got); err != nil {
+					t.Fatalf("could not read: %v", err)
+				}
+
+				// Frames of the same size as the one that was read, without a
+				// byte in common with it, that are not decoded.
+				for range 4 {
+					frame := framed(fill(0xff, len(tc.wire)))
+					if _, err := ReadFrom(bytes.NewReader(frame), rejecting{}); !errors.Is(err, errTestDecode) {
+						t.Fatalf("unexpected error: want %v, got %v", errTestDecode, err)
+					}
+				}
+
+				if !reflect.DeepEqual(got, tc.mock) {
+					t.Errorf("mock data was modified by reading the frames after it:\nwant %+v\ngot  %+v", tc.mock, got)
+				}
+			})
+		}
+	})
+
+	// The frame is read into a pooled buffer and decoded by a pooled decoder, so
+	// the only allocations are those of the value that is decoded, of which the
+	// counters have none.
+	t.Run("does not allocate", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("a sync.Pool drops items at random when the race detector is enabled")
+		}
+
+		want := &counters{id: ulid.Make(), term: 7, index: 1 << 40, live: true}
+		frame, err := Marshal(want)
+		if err != nil {
+			t.Fatalf("could not marshal: %v", err)
+		}
+
+		var (
+			got    = &counters{}
+			reader = bytes.NewReader(frame)
+		)
+
+		allocs := testing.AllocsPerRun(100, func() {
+			reader.Reset(frame)
+			if _, err := ReadFrom(reader, got); err != nil {
+				t.Fatalf("could not read: %v", err)
+			}
+		})
+
+		if allocs != 0 {
+			t.Errorf("expected no allocations to read a value, got %v", allocs)
+		}
+
+		if *got != *want {
+			t.Errorf("unexpected counters read: want %+v, got %+v", *want, *got)
+		}
+	})
+
+	// A value that allocates when it is decoded is read with one allocation
+	// fewer than it is unmarshaled with, which is the decoder of Unmarshal.
+	t.Run("allocates less than unmarshal", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("a sync.Pool drops items at random when the race detector is enabled")
+		}
+
+		mock := benchMock(528, 21, 8)
+		frame, err := Marshal(mock)
+		if err != nil {
+			t.Fatalf("could not marshal: %v", err)
+		}
+
+		unmarshal := testing.AllocsPerRun(100, func() {
+			if err := Unmarshal(frame, &MockData{order: mock.order}); err != nil {
+				t.Fatalf("could not unmarshal: %v", err)
+			}
+		})
+
+		reader := bytes.NewReader(frame)
+		read := testing.AllocsPerRun(100, func() {
+			reader.Reset(frame)
+			if _, err := ReadFrom(reader, &MockData{order: mock.order}); err != nil {
+				t.Fatalf("could not read: %v", err)
+			}
+		})
+
+		if read >= unmarshal {
+			t.Errorf("expected fewer allocations to read a value than the %v to unmarshal it, got %v", unmarshal, read)
+		}
+	})
+}
+
+// Random mock data structs, whose fields are encoded in a random order, must be
+// read as the same struct from the frame that they are marshaled to.
+func TestMarshalReadFrom(t *testing.T) {
+	for range 256 {
+		want := randomMockData()
+
+		data, err := Marshal(want)
+		if err != nil {
+			t.Fatalf("could not marshal %+v: %v", want, err)
+		}
+
+		got := &MockData{order: want.order}
+		n, err := ReadFrom(bytes.NewReader(data), got)
+		if err != nil {
+			t.Fatalf("could not read %+v from %x: %v", want, data, err)
+		}
+
+		if n != int64(len(data)) {
+			t.Fatalf("expected the %d bytes marshaled to be read, got %d for %+v", len(data), n, want)
+		}
+
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("unexpected mock data read from %x:\nwant %+v\ngot  %+v", data, want, got)
+		}
+	}
+}
+
+// Random mock data structs, whose fields are encoded in a random order, must be
+// unmarshaled as the same struct from the frame that is written for them.
+func TestWriteToUnmarshal(t *testing.T) {
+	for range 256 {
+		var (
+			want = randomMockData()
+			buf  bytes.Buffer
+		)
+
+		n, err := WriteTo(&buf, want)
+		if err != nil {
+			t.Fatalf("could not write %+v: %v", want, err)
+		}
+
+		if size := want.Size(); n != int64(wantUvarintLen(uint64(size))+size) || n != int64(buf.Len()) {
+			t.Fatalf("expected %d bytes to be the frame of the Size() bytes written, got a size of %d and %d bytes for %+v", n, size, buf.Len(), want)
+		}
+
+		got := &MockData{order: want.order}
+		if err = Unmarshal(buf.Bytes(), got); err != nil {
+			t.Fatalf("could not unmarshal %+v from %x: %v", want, buf.Bytes(), err)
+		}
+
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("unexpected mock data unmarshaled from %x:\nwant %+v\ngot  %+v", buf.Bytes(), want, got)
+		}
+	}
+}
+
+// Random mock data structs, whose fields are encoded in a random order, must be
+// read as the same structs, in the order that they were written, from a stream
+// that they are written to one after another.
+func TestWriteToReadFrom(t *testing.T) {
+	var (
+		mocks  = make([]*MockData, 256)
+		stream bytes.Buffer
+		wrote  int64
+	)
+
+	for i := range mocks {
+		mocks[i] = randomMockData()
+
+		n, err := WriteTo(&stream, mocks[i])
+		if err != nil {
+			t.Fatalf("could not write %+v: %v", mocks[i], err)
+		}
+		wrote += n
+	}
+
+	if wrote != int64(stream.Len()) {
+		t.Fatalf("expected the %d bytes of the stream to be written, got %d", stream.Len(), wrote)
+	}
+
+	readers := []struct {
+		name string
+		wrap func(io.Reader) io.Reader
+	}{
+		{"all at once", func(r io.Reader) io.Reader { return r }},
+		{"one byte at a time", iotest.OneByteReader},
+		{"half of each read", iotest.HalfReader},
+		{"buffered", func(r io.Reader) io.Reader { return bufio.NewReaderSize(r, 512) }},
+	}
+
+	for _, reader := range readers {
+		t.Run(reader.name, func(t *testing.T) {
+			var (
+				r    = reader.wrap(bytes.NewReader(stream.Bytes()))
+				read int64
+			)
+
+			for i, want := range mocks {
+				got := &MockData{order: want.order}
+				n, err := ReadFrom(r, got)
+				if err != nil {
+					t.Fatalf("could not read mock data %d after %d bytes: %v", i, read, err)
+				}
+				read += n
+
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("unexpected mock data %d read:\nwant %+v\ngot  %+v", i, want, got)
+				}
+			}
+
+			if read != wrote {
+				t.Errorf("expected the %d bytes written to be read, got %d", wrote, read)
+			}
+
+			if n, err := ReadFrom(r, &MockData{order: naturalOrder}); n != 0 || err != io.EOF {
+				t.Errorf("expected io.EOF without any bytes read at the end of the stream, got %d bytes (%v)", n, err)
+			}
+		})
+	}
+
+	// The encoders and read buffers are pooled, so values that are written and
+	// read at the same time must not share them.
+	t.Run("concurrent", func(t *testing.T) {
+		var wg sync.WaitGroup
+		for worker := range 8 {
+			wg.Go(func() {
+				var buf bytes.Buffer
+				for i := worker; i < len(mocks); i += 8 {
+					want := mocks[i]
+					if _, err := WriteTo(&buf, want); err != nil {
+						t.Errorf("could not write mock data %d: %v", i, err)
+						return
+					}
+
+					got := &MockData{order: want.order}
+					if _, err := ReadFrom(&buf, got); err != nil {
+						t.Errorf("could not read mock data %d: %v", i, err)
+						return
+					}
+
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("unexpected mock data %d read:\nwant %+v\ngot  %+v", i, want, got)
+						return
+					}
+				}
+			})
+		}
+		wg.Wait()
 	})
 }
 

@@ -25,6 +25,13 @@ import (
 
 var errTestDecode = errors.New("test decode failure")
 
+// Keeps the fixed bytes that are decoded while their allocations are counted.
+var fixedSink []byte
+
+// Keeps the struct whose array fixed bytes are decoded into on the heap while
+// the allocations are counted.
+var fixedRecord any
+
 // rejecting is a Decodable that reads a byte and then fails.
 type rejecting struct{}
 
@@ -439,10 +446,11 @@ func TestDecodeFixed(t *testing.T) {
 		})
 	}
 
-	// The bytes alias the data and are not a copy, but their capacity ends where
-	// they do: appending to them must not overwrite the data that follows, which
-	// has not been decoded yet and belongs to the caller.
-	t.Run("alias", func(t *testing.T) {
+	// The bytes are a copy and do not alias the data: the data can be overwritten
+	// once they are decoded, as ReadFrom does when it reuses its read buffer, and
+	// neither writing nor appending to them modifies the data, which belongs to
+	// the caller.
+	t.Run("copy", func(t *testing.T) {
 		data := seq(8)
 		d := NewDecoder(data)
 
@@ -455,28 +463,59 @@ func TestDecodeFixed(t *testing.T) {
 			t.Fatalf("expected 3 bytes with a capacity of 3, got %d bytes with a capacity of %d", len(got), cap(got))
 		}
 
-		if &got[0] != &data[0] {
-			t.Error("expected the fixed bytes to alias the data, got a copy")
+		if &got[0] == &data[0] {
+			t.Error("expected the fixed bytes to be a copy, got an alias of the data")
 		}
 
+		// Overwrite the data, including the bytes that have not been decoded.
+		for i := range data {
+			data[i] = 0xff
+		}
+
+		if want := seq(3); !bytes.Equal(got, want) {
+			t.Errorf("fixed bytes were modified by writing to the data: want %x, got %x", want, got)
+		}
+
+		// Overwrite the fixed bytes and append to them.
+		got[0] = 0xee
 		got = append(got, 0xee, 0xef)
-		if !bytes.Equal(data, seq(8)) {
-			t.Errorf("data was modified by appending to the fixed bytes:\nwant %x\ngot  %x", seq(8), data)
+		if want := fill(0xff, 8); !bytes.Equal(data, want) {
+			t.Errorf("data was modified by writing to the fixed bytes:\nwant %x\ngot  %x", want, data)
 		}
 
-		if want := []byte{0x00, 0x01, 0x02, 0xee, 0xef}; !bytes.Equal(got, want) {
-			t.Errorf("unexpected fixed bytes after appending to them: want %x, got %x", want, got)
+		if want := []byte{0xee, 0x01, 0x02, 0xee, 0xef}; !bytes.Equal(got, want) {
+			t.Errorf("unexpected fixed bytes after writing to them: want %x, got %x", want, got)
 		}
 
-		if c, err := d.DecodeByte(); err != nil || c != 0x03 {
-			t.Errorf("unexpected byte decoded after the fixed bytes: want 0x03, got %#x (%v)", c, err)
+		if c, err := d.DecodeByte(); err != nil || c != 0xff {
+			t.Errorf("unexpected byte decoded after the fixed bytes: want 0xff, got %#x (%v)", c, err)
 		}
 	})
 
-	t.Run("does not allocate", func(t *testing.T) {
-		d := NewDecoder(seq(64))
-		if allocs := testing.AllocsPerRun(100, func() { d.i = 0; d.DecodeFixed(64) }); allocs != 0 {
-			t.Errorf("expected no allocations to decode fixed bytes, got %v", allocs)
+	// The copy is the only allocation, and nothing is allocated for no bytes or
+	// for more bytes than remain, however many are asked for.
+	t.Run("allocations", func(t *testing.T) {
+		tests := []struct {
+			name string
+			n    int
+			want float64
+		}{
+			{"all of the data", 64, 1},
+			{"part of the data", 16, 1},
+			{"no bytes", 0, 0},
+			{"longer than the data", 65, 0},
+			{"largest int", math.MaxInt, 0},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				// The bytes are kept, as a struct that decodes them keeps them, so
+				// that the compiler cannot make the copy on the stack.
+				d := NewDecoder(seq(64))
+				if allocs := testing.AllocsPerRun(100, func() { d.i = 0; fixedSink, _ = d.DecodeFixed(tc.n) }); allocs != tc.want {
+					t.Errorf("expected %v allocations to decode fixed bytes, got %v", tc.want, allocs)
+				}
+			})
 		}
 	})
 
@@ -495,6 +534,208 @@ func TestDecodeFixed(t *testing.T) {
 		}
 
 		if _, err := d.DecodeFixed(1); !errors.Is(err, io.EOF) {
+			t.Errorf("expected io.EOF after all of the data is decoded, got %v", err)
+		}
+	})
+}
+
+// Fixed bytes are decoded into the bytes of the caller, such as the array field
+// of a struct, without an allocation: exactly as many bytes as the destination
+// has are read. No bytes are decoded without an error wherever the decoder is,
+// as for DecodeFixed, and nothing is read or written when there is an error.
+func TestDecodeFixedTo(t *testing.T) {
+	tests := []struct {
+		name string
+		n    int
+		data []byte
+		want []byte
+		read int
+		err  error
+	}{
+		{"all of the data", 4, seq(4), seq(4), 4, nil},
+		{"one byte", 1, seq(4), []byte{0x00}, 1, nil},
+		{"part of the data", 3, seq(8), seq(3), 3, nil},
+		{"more than a varint", 64, seq(70), seq(64), 64, nil},
+		{"high bits", 2, []byte{0x80, 0xff, 0x01}, []byte{0x80, 0xff}, 2, nil},
+
+		{"no bytes", 0, seq(4), nil, 0, nil},
+		{"no bytes without data", 0, nil, nil, 0, nil},
+
+		{"one byte longer than the data", 5, seq(4), nil, 0, io.ErrUnexpectedEOF},
+		{"twice the data", 8, seq(4), nil, 0, io.ErrUnexpectedEOF},
+		{"no data", 4, nil, nil, 0, io.EOF},
+	}
+
+	for _, tc := range tests {
+		// The destination is filled with a marker and is returned as the value
+		// that is decoded, which is nil if no bytes are or if there is an error.
+		fixed := func(d *Decoder) ([]byte, error) {
+			dst := fill(0xdd, tc.n)
+			if err := d.DecodeFixedTo(dst); err != nil {
+				if !bytes.Equal(dst, fill(0xdd, tc.n)) {
+					t.Errorf("destination was modified with an error: got %x", dst)
+				}
+				return nil, err
+			}
+
+			if len(dst) == 0 {
+				return nil, nil
+			}
+			return dst, nil
+		}
+
+		runDecodeTests(t, fixed, []decodeTest[[]byte]{
+			{name: tc.name, data: tc.data, want: tc.want, read: tc.read, err: tc.err},
+		})
+	}
+
+	// A nil destination has no bytes, as an empty one does.
+	t.Run("nil destination", func(t *testing.T) {
+		for _, data := range [][]byte{nil, seq(4)} {
+			d := NewDecoder(data)
+			if err := d.DecodeFixedTo(nil); err != nil || d.i != 0 {
+				t.Errorf("expected nothing to be decoded from %d bytes, got %d bytes read (%v)", len(data), d.i, err)
+			}
+		}
+	})
+
+	// The same bytes are decoded, and the decoder is left where it would be, as
+	// when the fixed bytes are returned as a copy.
+	t.Run("same as DecodeFixed", func(t *testing.T) {
+		data := seq(70)
+		for _, n := range []int{0, 1, 16, 64, 70, 71, 200} {
+			var (
+				copied = NewDecoder(data)
+				filled = NewDecoder(data)
+				dst    = make([]byte, n)
+			)
+
+			// Both start after a byte that has been decoded.
+			copied.DecodeByte()
+			filled.DecodeByte()
+
+			want, wantErr := copied.DecodeFixed(n)
+			err := filled.DecodeFixedTo(dst)
+
+			if err != wantErr || filled.i != copied.i {
+				t.Errorf("unexpected result for %d bytes: want index %d (%v), got index %d (%v)", n, copied.i, wantErr, filled.i, err)
+			}
+
+			if err == nil && !bytes.Equal(dst, want) {
+				t.Errorf("unexpected fixed bytes decoded for %d bytes: want %x, got %x", n, want, dst)
+			}
+		}
+	})
+
+	// An array field is decoded in place by slicing it, and part of an array is
+	// decoded without the bytes around it being modified.
+	t.Run("array", func(t *testing.T) {
+		var s struct {
+			id  [16]byte
+			sum [8]byte
+		}
+
+		d := NewDecoder(seq(24))
+		if err := d.DecodeFixedTo(s.id[:]); err != nil {
+			t.Fatalf("could not decode fixed bytes: %v", err)
+		}
+
+		if err := d.DecodeFixedTo(s.sum[2:6]); err != nil {
+			t.Fatalf("could not decode fixed bytes: %v", err)
+		}
+
+		if want := [16]byte(seq(16)); s.id != want {
+			t.Errorf("unexpected array decoded: want %x, got %x", want, s.id)
+		}
+
+		if want := [8]byte{0, 0, 16, 17, 18, 19, 0, 0}; s.sum != want {
+			t.Errorf("unexpected part of an array decoded: want %x, got %x", want, s.sum)
+		}
+
+		if c, err := d.DecodeByte(); err != nil || c != 20 {
+			t.Errorf("unexpected byte decoded after the fixed bytes: want 0x14, got %#x (%v)", c, err)
+		}
+	})
+
+	// The destination belongs to the caller and is a copy of the data: neither
+	// is modified by writing to the other.
+	t.Run("copy", func(t *testing.T) {
+		var (
+			data = seq(8)
+			d    = NewDecoder(data)
+			dst  = make([]byte, 3, 8)
+		)
+
+		if err := d.DecodeFixedTo(dst); err != nil {
+			t.Fatalf("could not decode fixed bytes: %v", err)
+		}
+
+		for i := range data {
+			data[i] = 0xff
+		}
+
+		if want := seq(3); !bytes.Equal(dst, want) {
+			t.Errorf("fixed bytes were modified by writing to the data: want %x, got %x", want, dst)
+		}
+
+		// Only the length of the destination is written to, not its capacity.
+		if want := make([]byte, 5); !bytes.Equal(dst[3:8], want) {
+			t.Errorf("expected the capacity of the destination not to be written to, got %x", dst[3:8])
+		}
+
+		dst[0] = 0xee
+		if want := fill(0xff, 8); !bytes.Equal(data, want) {
+			t.Errorf("data was modified by writing to the fixed bytes:\nwant %x\ngot  %x", want, data)
+		}
+	})
+
+	// Nothing is allocated, even when the destination is on the heap as the
+	// field of a struct that is decoded is, or when there is an error.
+	t.Run("does not allocate", func(t *testing.T) {
+		type record struct{ sum [64]byte }
+
+		tests := []struct {
+			name string
+			data []byte
+		}{
+			{"all of the data", seq(64)},
+			{"part of the data", seq(128)},
+			{"longer than the data", seq(63)},
+			{"no data", nil},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				d := NewDecoder(tc.data)
+				fixedRecord = &record{}
+
+				allocs := testing.AllocsPerRun(100, func() {
+					d.i = 0
+					d.DecodeFixedTo(fixedRecord.(*record).sum[:])
+				})
+
+				if allocs != 0 {
+					t.Errorf("expected no allocations to decode fixed bytes into an array, got %v", allocs)
+				}
+			})
+		}
+	})
+
+	// Each read starts where the one before it stopped.
+	t.Run("sequence", func(t *testing.T) {
+		d := NewDecoder(slices.Clip(seq(8)))
+		for i, want := range [][]byte{{0, 1, 2}, {3}, {4, 5, 6, 7}} {
+			got := make([]byte, len(want))
+			if err := d.DecodeFixedTo(got); err != nil {
+				t.Fatalf("could not decode fixed bytes %d: %v", i, err)
+			}
+
+			if !bytes.Equal(got, want) {
+				t.Errorf("unexpected fixed bytes %d decoded: want %x, got %x", i, want, got)
+			}
+		}
+
+		if err := d.DecodeFixedTo(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Errorf("expected io.EOF after all of the data is decoded, got %v", err)
 		}
 	})
@@ -824,7 +1065,7 @@ func modelStruct(data []byte) (p decodedPerson, n int, ok bool) {
 }
 
 // The number of methods that an operation chooses from.
-const decoderOperations = 14
+const decoderOperations = 15
 
 // The numbers of fixed bytes that the largest arguments of an operation decode,
 // none of which can be decoded from the data of these tests: they are negative
@@ -958,6 +1199,22 @@ func checkDecodes(t *testing.T, data, ops []byte) (decoded int) {
 				out.person = person{}
 			}
 			got = out
+		case 14:
+			// The fixed bytes are decoded into a destination of the length of the
+			// argument, which must not be modified if they cannot be decoded.
+			n := int(arg)
+			if ok = n <= len(rest); ok {
+				want, read = string(rest[:n]), n
+			}
+
+			dst := fill(0xdd, n)
+			if err = d.DecodeFixedTo(dst); err != nil {
+				if !bytes.Equal(dst, fill(0xdd, n)) {
+					t.Fatalf("operation %d: destination was modified with the error %v: %x", i/2, err, dst)
+				}
+				dst = nil
+			}
+			got = string(dst)
 		}
 
 		if d.i < start || d.i > len(orig) {
@@ -1030,6 +1287,8 @@ func operationsData(ops []byte) (data []byte, values int) {
 				continue
 			}
 			data = append(data, seq(int(arg))...)
+		case 14:
+			data = append(data, seq(int(arg))...)
 		case 10, 11:
 			data = append(data, fill(arg, 16)...)
 		case 13:
@@ -1088,6 +1347,7 @@ func FuzzDecoder(f *testing.F) {
 		{7, 250, 8, 0, 9, 16, 10, 1, 11, 2, 12, 77, 13, 41, 13, 40},
 		{2, 44, 0, 255, 9, 0, 13, 255, 12, 128, 4, 0},
 		{3, 1, 9, 250, 9, 252, 9, 254, 9, 3, 9, 0},
+		{14, 0, 14, 1, 4, 1, 14, 64, 14, 255, 3, 7},
 	} {
 		data, _ := operationsData(ops)
 		f.Add(data, ops)
@@ -1250,9 +1510,12 @@ func BenchmarkDecode(b *testing.B) {
 // Unmarshal a message of a number and a string of each size.
 func BenchmarkUnmarshal(b *testing.B) {
 	for _, n := range []int{16, 500, 4000, 60000} {
-		data := wire([]byte{0x07}, binary.AppendUvarint(nil, uint64(n)), fill('n', n))
+		// The benchmarks are named for the size of the encoding, without the
+		// size of the frame that it is unmarshaled from.
+		encoding := wire([]byte{0x07}, binary.AppendUvarint(nil, uint64(n)), fill('n', n))
+		data := framed(encoding)
 
-		b.Run(fmt.Sprintf("size=%d", len(data)), func(b *testing.B) {
+		b.Run(fmt.Sprintf("size=%d", len(encoding)), func(b *testing.B) {
 			msg := &person{}
 
 			b.SetBytes(int64(len(data)))

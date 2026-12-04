@@ -43,9 +43,11 @@ func (r *repeatReader) Read(p []byte) (int, error) {
 //
 //   - binary and gob produce a new []byte for every entry; gob needs a new
 //     encoder to do so, which writes the type definition with every entry.
-//   - binary-to and gob-stream write into a reused buffer; gob-stream uses one
-//     long-lived encoder, so the type definition is only written once and is
-//     excluded from the measurement.
+//   - binary-append, binary-stream and gob-stream write into a reused buffer:
+//     binary-append appends the frame that binary marshals to a reused []byte,
+//     binary-stream writes it to a reused bytes.Buffer as an io.WriterTo, and
+//     gob-stream uses one long-lived encoder on a reused bytes.Buffer, so the
+//     type definition is only written once and is excluded from the measurement.
 func BenchmarkEntryMarshal(b *testing.B) {
 	for _, size := range benchDataSizes {
 		entry := benchEntry(size)
@@ -81,21 +83,37 @@ func BenchmarkEntryMarshal(b *testing.B) {
 				b.ReportMetric(float64(n), "wire-bytes")
 			})
 
-			b.Run("codec=binary-to", func(b *testing.B) {
-				var (
-					n   int
-					err error
-				)
-
-				buf := make([]byte, entryBaseSize+len(entry.Data))
+			b.Run("codec=binary-append", func(b *testing.B) {
+				// The first entry grows the buffer to the size of the frame.
+				buf, err := entry.AppendBinary(nil)
+				if err != nil {
+					b.Fatal(err)
+				}
 
 				b.ReportAllocs()
 				for b.Loop() {
-					if n, err = entry.MarshalBinaryTo(buf); err != nil {
+					if buf, err = entry.AppendBinary(buf[:0]); err != nil {
 						b.Fatal(err)
 					}
 				}
-				b.ReportMetric(float64(n), "wire-bytes")
+				b.ReportMetric(float64(len(buf)), "wire-bytes")
+			})
+
+			b.Run("codec=binary-stream", func(b *testing.B) {
+				// The first entry grows the buffer to the size of the frame.
+				var buf bytes.Buffer
+				if _, err := entry.WriteTo(&buf); err != nil {
+					b.Fatal(err)
+				}
+
+				b.ReportAllocs()
+				for b.Loop() {
+					buf.Reset()
+					if _, err := entry.WriteTo(&buf); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(buf.Len()), "wire-bytes")
 			})
 
 			b.Run("codec=gob-stream", func(b *testing.B) {
@@ -126,8 +144,10 @@ func BenchmarkEntryMarshal(b *testing.B) {
 //   - binary decodes one encoded entry held in memory.
 //   - gob decodes one self-contained message with a new decoder, which has to
 //     read and compile the type definition for every entry.
-//   - gob-stream decodes from one long-lived decoder, so the type definition is
-//     only read once and is excluded from the measurement.
+//   - binary-stream and gob-stream decode one entry after another from a stream:
+//     binary-stream reads each frame from it as an io.ReaderFrom, and gob-stream
+//     uses one long-lived decoder, so the type definition is only read once and
+//     is excluded from the measurement.
 func BenchmarkEntryUnmarshal(b *testing.B) {
 	for _, size := range benchDataSizes {
 		entry := benchEntry(size)
@@ -172,6 +192,30 @@ func BenchmarkEntryUnmarshal(b *testing.B) {
 				for b.Loop() {
 					var got gobEntry
 					if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&got); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("codec=binary-stream", func(b *testing.B) {
+				data, err := entry.MarshalBinary()
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				// The stream is the same frame over and over, held in memory.
+				stream := &repeatReader{data: data}
+
+				var check Entry
+				if _, err := check.ReadFrom(stream); err != nil {
+					b.Fatal(err)
+				}
+				requireEntryEqual(b, &entry, &check)
+
+				b.ReportAllocs()
+				for b.Loop() {
+					var got Entry
+					if _, err := got.ReadFrom(stream); err != nil {
 						b.Fatal(err)
 					}
 				}

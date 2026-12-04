@@ -7,6 +7,7 @@ import (
 	"time"
 	"uuid"
 
+	"go.rtnl.ai/raft/pid"
 	"go.rtnl.ai/ulid"
 )
 
@@ -220,6 +221,12 @@ func (e *Encoder) EncodeULID(u ulid.ULID) (int, error) {
 // Shortcut for EncodeFixed(u[:])
 func (e *Encoder) EncodeUUID(u uuid.UUID) (int, error) {
 	return e.EncodeFixed(u[:])
+}
+
+// Encode a PID which is always 16 bytes to the frame.
+// Shortcut for EncodeFixed(p[:])
+func (e *Encoder) EncodePID(p pid.PID) (int, error) {
+	return e.EncodeFixed(p[:])
 }
 
 // Encode a timestamp as a unix epoch int64 with nanoseconds resolution; the zero

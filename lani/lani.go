@@ -26,7 +26,9 @@ type Encodable interface {
 // Specifies the interface for objects that can be decoded using lani.
 type Decodable interface {
 	// The object itself will decide how to decode itself from the decoder, generally by
-	// specify the decode order in the same exact order as the Encode method.
+	// specify the decode order in the same exact order as the Encode method. The
+	// decoder must not be used after Decode returns: Unmarshal and ReadFrom reuse it
+	// for the next value that is decoded.
 	Decode(*Decoder) error
 }
 
@@ -75,7 +77,10 @@ func Append(dst []byte, v Encodable) (_ []byte, err error) {
 // than the size of the frame and ErrTrailingData is returned if any bytes follow
 // the frame or remain in the frame after v has been decoded.
 func Unmarshal(data []byte, v Decodable) (err error) {
-	decoder := NewDecoder(data)
+	// The decoder is passed to v, so it would be allocated on the heap for every
+	// value that is unmarshaled if it was not pooled.
+	decoder := getDecoder(data)
+	defer putDecoder(decoder)
 
 	// Read the encoded size of the frame from the beginning of the byte slice.
 	// This ensures that Unmarshal can read from a byte slice created by WriteTo.

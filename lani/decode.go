@@ -7,6 +7,7 @@ import (
 	"time"
 	"uuid"
 
+	"go.rtnl.ai/raft/pid"
 	"go.rtnl.ai/ulid"
 )
 
@@ -282,6 +283,21 @@ func (d *Decoder) DecodeUUID() (uuid.UUID, error) {
 	}
 
 	out := uuid.UUID(d.buf[d.i : d.i+16])
+	d.i += 16
+	return out, nil
+}
+
+// Decode a PID as 16 fixed bytes from the underlying buffer.
+func (d *Decoder) DecodePID() (pid.PID, error) {
+	if d.i >= len(d.buf) {
+		return pid.PID{}, io.EOF
+	}
+
+	if d.i+16 > len(d.buf) {
+		return pid.PID{}, io.ErrUnexpectedEOF
+	}
+
+	out := pid.PID(d.buf[d.i : d.i+16])
 	d.i += 16
 	return out, nil
 }

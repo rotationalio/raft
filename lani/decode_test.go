@@ -16,6 +16,7 @@ import (
 	"time"
 	"uuid"
 
+	"go.rtnl.ai/raft/pid"
 	"go.rtnl.ai/ulid"
 )
 
@@ -763,6 +764,20 @@ func TestDecodeUUID(t *testing.T) {
 	runDecodeTests(t, (*Decoder).DecodeUUID, identifierTests[uuid.UUID]())
 }
 
+// A PID is 16 fixed bytes, as the other identifiers are, whatever it was made
+// from: the zeros that follow the 8 bytes of a number are bytes of the PID.
+func TestDecodePID(t *testing.T) {
+	number := wire([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, fill(0x00, 8))
+
+	runDecodeTests(t, (*Decoder).DecodePID, append(identifierTests[pid.PID](),
+		decodeTest[pid.PID]{name: "number", data: number, want: pid.PID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, read: 16},
+		decodeTest[pid.PID]{name: "number followed by data", data: wire(number, []byte{0x09}), want: pid.PID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, read: 16},
+
+		// A number that is not followed by the zeros of its PID is not a PID.
+		decodeTest[pid.PID]{name: "8 bytes of a number", data: number[:8], err: io.ErrUnexpectedEOF},
+	))
+}
+
 // A timestamp is the varint of its unix nanoseconds and is decoded in UTC, which
 // is compared here along with the instant in time. Zero is the zero time and not
 // the unix epoch, which the encoder does not write.
@@ -881,6 +896,7 @@ func TestDecodeLongerThanData(t *testing.T) {
 		str   = func(d *Decoder) error { _, err := d.DecodeString(); return err }
 		strs  = func(d *Decoder) error { _, err := d.DecodeStringSlice(); return err }
 		uid   = func(d *Decoder) error { _, err := d.DecodeUUID(); return err }
+		node  = func(d *Decoder) error { _, err := d.DecodePID(); return err }
 
 		// The uvarints of the largest int64, the number after it, which is
 		// negative as an int, and the largest uint64.
@@ -921,6 +937,11 @@ func TestDecodeLongerThanData(t *testing.T) {
 		{"uuid/one byte short", uid, seq(15), io.ErrUnexpectedEOF},
 		{"uuid/one byte", uid, seq(1), io.ErrUnexpectedEOF},
 		{"uuid/no data", uid, nil, io.EOF},
+
+		{"pid/all of the data", node, seq(16), nil},
+		{"pid/one byte short", node, seq(15), io.ErrUnexpectedEOF},
+		{"pid/one byte", node, seq(1), io.ErrUnexpectedEOF},
+		{"pid/no data", node, nil, io.EOF},
 	}
 
 	for _, tc := range tests {
@@ -1065,7 +1086,7 @@ func modelStruct(data []byte) (p decodedPerson, n int, ok bool) {
 }
 
 // The number of methods that an operation chooses from.
-const decoderOperations = 15
+const decoderOperations = 16
 
 // The numbers of fixed bytes that the largest arguments of an operation decode,
 // none of which can be decoded from the data of these tests: they are negative
@@ -1215,6 +1236,11 @@ func checkDecodes(t *testing.T, data, ops []byte) (decoded int) {
 				dst = nil
 			}
 			got = string(dst)
+		case 15:
+			if ok = len(rest) >= 16; ok {
+				want, read = pid.PID(rest[:16]), 16
+			}
+			got, err = d.DecodePID()
 		}
 
 		if d.i < start || d.i > len(orig) {
@@ -1289,7 +1315,7 @@ func operationsData(ops []byte) (data []byte, values int) {
 			data = append(data, seq(int(arg))...)
 		case 14:
 			data = append(data, seq(int(arg))...)
-		case 10, 11:
+		case 10, 11, 15:
 			data = append(data, fill(arg, 16)...)
 		case 13:
 			data = append(data, arg&1)
@@ -1348,6 +1374,7 @@ func FuzzDecoder(f *testing.F) {
 		{2, 44, 0, 255, 9, 0, 13, 255, 12, 128, 4, 0},
 		{3, 1, 9, 250, 9, 252, 9, 254, 9, 3, 9, 0},
 		{14, 0, 14, 1, 4, 1, 14, 64, 14, 255, 3, 7},
+		{15, 0, 15, 255, 10, 3, 15, 7, 3, 1, 15, 9},
 	} {
 		data, _ := operationsData(ops)
 		f.Add(data, ops)

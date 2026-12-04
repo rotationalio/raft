@@ -8,15 +8,26 @@ To simplify local concurrency, the implementation of the state machine serialize
 
 ## Data Serialization
 
-In order to maximize data serialization performance we do not use `gob` or protocol buffers in this package, both of which require reflection (benchmarks show that the custom data serialization in this package is 5-10x faster than `gob`). The serializable data structs such as `Entry`, `Snapshot`, `Message`, etc. implement `encoding.BinaryMarshaler`, `encoding.BinaryUnmarshaler`, `encoding.BinaryAppender`, `io.WriterTo` and `io.ReaderFrom` to make reading and writing these structs easier.
+In order to maximize data serialization performance we do not use `gob` or protocol buffers in this package, both of which require reflection. The serializable data structs such as `Entry`, `Snapshot`, `Message`, etc. are encoded with [`lani`](lani/README.md) instead, the byte serialization format of this package: each struct implements `lani.Encodable` and `lani.Decodable` to write its fields one after another to a `lani.Encoder` and to read them back in the same order from a `lani.Decoder`. The benchmarks in [`entry_bench_test.go`](entry_bench_test.go) show that, for entries of up to 1KiB, this is 2.5-4x faster than a long-lived `gob` stream and at least 8x faster than encoding each entry with `gob` on its own.
 
-The data format is generally the same across all structs and data is represented in binary form in the following order:
+Pointers to these structs implement `encoding.BinaryMarshaler`, `encoding.BinaryUnmarshaler`, `encoding.BinaryAppender`, `io.WriterTo` and `io.ReaderFrom` to make reading and writing them easier. All of these methods read and write the same bytes, so what is written with one can be read with another.
 
-1. Fixed Length Metadata
-2. Varint Metadata
-3. Variable length Metadata
+Every struct is marshaled as a frame: the size of its encoding as a uvarint, followed by the encoding itself. The size delimits the struct, so structs can be written one after another to a stream and read back without reading past the end of each one. The data that is unmarshaled must be exactly one frame, and the frame exactly one encoding: `lani.ErrTrailingData` is returned for any bytes that remain.
 
-The header order is designed to maximize the ease of coding marshal and unmarshal functions, and is not necessarily the same order represented in the struct.
+The encoding has no field numbers and no type definitions. The data format is generally the same across all structs and data is represented in binary form in the following order:
+
+1. Version: a single byte, currently `1`, so that the format can be changed without misreading the data that was written before. `ErrEncodingVersion` is returned when decoding any other version.
+2. Metadata: single bytes and fixed length identifiers (such as the 16 bytes of a `pid.PID`) are written as they are, unsigned integers as uvarints and timestamps as the zig-zag varint of their Unix nanoseconds, with `0` for the zero time.
+3. Variable length data: the length of the data as a uvarint, followed by the data.
+
+| Struct     | Encoding                                                                                                                         |
+|:-----------|:---------------------------------------------------------------------------------------------------------------------------------|
+| `Entry`    | version (1 byte), type (1 byte), term (uvarint), index (uvarint), data length (uvarint), data                                    |
+| `Snapshot` | version (1 byte), term (uvarint), index (uvarint), leader (16 bytes), created (varint), data length (uvarint), data              |
+
+For example, `Entry{Type: EntryNormal, Term: 7, Index: 42, Data: []byte("hello")}` is marshaled as the 11 bytes `0a 01 00 07 2a 05 68 65 6c 6c 6f`: a frame of 10 bytes that holds the version, the type, the term, the index and the 5 bytes of the data.
+
+The order of the fields is designed to maximize the ease of coding the encode and decode methods, and is not necessarily the same order represented in the struct. Timestamps are decoded in UTC because the time zone is not encoded, and a timestamp that is exactly the Unix epoch or is outside of the range of Unix nanoseconds in an `int64` cannot be encoded: `lani.ErrUnrepresentableTime` is returned.
 
 ## Terminology
 

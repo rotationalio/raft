@@ -3,6 +3,7 @@ package raft
 import (
 	"bytes"
 	"encoding"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -13,15 +14,20 @@ import (
 	"testing/iotest"
 	"time"
 
+	"go.rtnl.ai/raft/lani"
 	"go.rtnl.ai/raft/pid"
 )
 
+// The encoding methods have pointer receivers, so only a pointer to a snapshot is
+// marshaled, appended, written, and encoded.
 var (
-	_ encoding.BinaryMarshaler   = Snapshot{}
+	_ encoding.BinaryMarshaler   = (*Snapshot)(nil)
 	_ encoding.BinaryUnmarshaler = (*Snapshot)(nil)
-	_ io.WriterTo                = Snapshot{}
+	_ encoding.BinaryAppender    = (*Snapshot)(nil)
+	_ io.WriterTo                = (*Snapshot)(nil)
 	_ io.ReaderFrom              = (*Snapshot)(nil)
-	_ encoding.BinaryAppender    = Snapshot{}
+	_ lani.Encodable             = (*Snapshot)(nil)
+	_ lani.Decodable             = (*Snapshot)(nil)
 	_ slog.LogValuer             = Snapshot{}
 	_ fmt.Stringer               = Snapshot{}
 )
@@ -36,33 +42,42 @@ var (
 	priorLeader = pid.PID{0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee, 0xee}
 )
 
-// A timestamp is encoded as the uvarint of its nanoseconds since the Unix epoch, so
-// these are paired with the encodings that were worked out by hand for them. The
-// zero time, a snapshot without a timestamp, is encoded as zero: a single zero byte.
+// A timestamp is encoded as the varint of its nanoseconds since the Unix epoch, which
+// are signed and so are written in the zig-zag encoding: these are paired with the
+// encodings that were worked out by hand for them. The zero time, a snapshot without
+// a timestamp, is encoded as zero: a single zero byte.
 var (
 	// The Unix epoch is zero nanoseconds, which is the encoding of the zero time, so
-	// it is encoded as a single zero byte and is decoded as the zero time.
+	// a snapshot that was created at exactly the epoch cannot be encoded.
 	epoch = time.Unix(0, 0)
 
-	// 2026-11-30T13:42:07.123456789Z is 1796046127123456789ns after the epoch.
+	// 2026-11-30T13:42:07.123456789Z is 1796046127123456789ns after the epoch, which
+	// is 3592092254246913578 in the zig-zag encoding.
 	created       = time.Date(2026, time.November, 30, 13, 42, 7, 123456789, time.UTC)
-	createdVarint = []byte{0x95, 0xc6, 0xa3, 0xfb, 0xfc, 0xcd, 0xb5, 0xf6, 0x18}
+	createdVarint = []byte{0xaa, 0x8c, 0xc7, 0xf6, 0xf9, 0x9b, 0xeb, 0xec, 0x31}
 
-	// The latest timestamp that has nanoseconds since the epoch, math.MaxInt64.
+	// The latest timestamp that has nanoseconds since the epoch, math.MaxInt64, which
+	// is math.MaxUint64-1 in the zig-zag encoding.
 	maxCreated       = time.Unix(0, math.MaxInt64)
-	maxCreatedVarint = []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f}
+	maxCreatedVarint = []byte{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}
 
-	// A nanosecond before the epoch is -1, which is encoded as math.MaxUint64 and
-	// so as maxVarint: the longest encoding that a timestamp can have.
+	// The earliest timestamp that has nanoseconds since the epoch, math.MinInt64,
+	// which is math.MaxUint64 in the zig-zag encoding and so is encoded as maxVarint:
+	// the longest encoding that a timestamp can have.
+	minCreated = time.Unix(0, math.MinInt64)
+
+	// A nanosecond before the epoch is -1, which is 1 in the zig-zag encoding.
 	beforeEpoch = time.Unix(0, -1)
 )
 
-// The wire format is hand-encoded in these tests so that the expected bytes are
-// independent of the implementation: the 16 bytes of the leader, uvarint term,
-// uvarint index, uvarint created timestamp, uvarint data length, and then the data.
+// The encoding of a snapshot is hand-encoded in these tests so that the expected
+// bytes are independent of the implementation: a byte for the version, uvarint term,
+// uvarint index, the 16 bytes of the leader, varint created timestamp, uvarint data
+// length, and then the data.
 //
-// Every encoder must produce exactly these bytes for the snapshot, and every decoder
-// must produce the snapshot from them.
+// A snapshot is marshaled, appended, and written as the frame of its encoding, and is
+// unmarshaled and read from it: every one of those must produce exactly the frame of
+// these bytes for the snapshot, or the snapshot from the frame of them.
 var snapshotEncodings = []struct {
 	name     string
 	snapshot Snapshot
@@ -71,221 +86,216 @@ var snapshotEncodings = []struct {
 	{
 		name:     "zero value",
 		snapshot: Snapshot{},
-		want:     wire(make([]byte, 16), []byte{0x00, 0x00, 0x00, 0x00}),
+		want:     wire([]byte{v1, 0x00, 0x00}, make([]byte, 16), []byte{0x00, 0x00}),
 	},
 	{
 		name:     "no timestamp",
 		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Data: []byte("a")},
-		want:     wire(seqLeader[:], []byte{0x01, 0x02, 0x00, 0x01, 'a'}),
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x00, 0x01, 'a'}),
 	},
 	{
 		name:     "nil data",
 		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 3)},
-		want:     wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x00}),
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x00}),
 	},
 	{
 		name:     "empty data",
 		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 3), Data: []byte{}},
-		want:     wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x00}),
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x00}),
 	},
 	{
 		name:     "single byte varints",
 		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 3), Data: []byte("abc")},
-		want:     wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x03, 'a', 'b', 'c'}),
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'}),
 	},
 	{
 		name:     "multi byte varints",
 		snapshot: Snapshot{Term: 300, Index: 16384, Leader: seqLeader, Created: time.Unix(0, 2097152), Data: []byte("x")},
-		want:     wire(seqLeader[:], []byte{0xac, 0x02, 0x80, 0x80, 0x01, 0x80, 0x80, 0x80, 0x01, 0x01, 'x'}),
+		want:     wire([]byte{v1, 0xac, 0x02, 0x80, 0x80, 0x01}, seqLeader[:], []byte{0x80, 0x80, 0x80, 0x02, 0x01, 'x'}),
 	},
 	{
 		name:     "multi byte data length",
 		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 3), Data: bytes.Repeat([]byte{0xab}, 200)},
-		want:     wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0xc8, 0x01}, bytes.Repeat([]byte{0xab}, 200)),
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0xc8, 0x01}, bytes.Repeat([]byte{0xab}, 200)),
 	},
 	{
 		name:     "timestamp with nanoseconds",
 		snapshot: Snapshot{Term: 7, Index: 42, Leader: seqLeader, Created: created, Data: []byte("hello")},
-		want:     wire(seqLeader[:], []byte{0x07, 0x2a}, createdVarint, []byte{0x05}, []byte("hello")),
+		want:     wire([]byte{v1, 0x07, 0x2a}, seqLeader[:], createdVarint, []byte{0x05}, []byte("hello")),
 	},
 	{
 		name:     "max leader, term, and index",
 		snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: created, Data: []byte{0xff}},
-		want:     wire(maxLeader[:], maxVarint, maxVarint, createdVarint, []byte{0x01, 0xff}),
+		want:     wire([]byte{v1}, maxVarint, maxVarint, maxLeader[:], createdVarint, []byte{0x01, 0xff}),
 	},
 	{
-		name:     "max timestamp",
+		name:     "latest timestamp",
 		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: maxCreated, Data: []byte("a")},
-		want:     wire(seqLeader[:], []byte{0x01, 0x02}, maxCreatedVarint, []byte{0x01, 'a'}),
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], maxCreatedVarint, []byte{0x01, 'a'}),
 	},
 	{
-		name:     "timestamp before the epoch",
+		name:     "earliest timestamp",
+		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: minCreated, Data: []byte("a")},
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], maxVarint, []byte{0x01, 'a'}),
+	},
+	{
+		name:     "timestamp a nanosecond before the epoch",
 		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: beforeEpoch, Data: []byte("a")},
-		want:     wire(seqLeader[:], []byte{0x01, 0x02}, maxVarint, []byte{0x01, 'a'}),
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x01, 0x01, 'a'}),
+	},
+	{
+		name:     "timestamp a nanosecond after the epoch",
+		snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 1), Data: []byte("a")},
+		want:     wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x02, 0x01, 'a'}),
 	},
 	{
 		name:     "longest header without data",
-		snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: beforeEpoch},
-		want:     wire(maxLeader[:], maxVarint, maxVarint, maxVarint, []byte{0x00}),
+		snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: minCreated},
+		want:     wire([]byte{v1}, maxVarint, maxVarint, maxLeader[:], maxVarint, []byte{0x00}),
 	},
 	{
 		name:     "longest header with data",
-		snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: beforeEpoch, Data: []byte("abcdefgh")},
-		want:     wire(maxLeader[:], maxVarint, maxVarint, maxVarint, []byte{0x08}, []byte("abcdefgh")),
+		snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: minCreated, Data: []byte("abcdefgh")},
+		want:     wire([]byte{v1}, maxVarint, maxVarint, maxLeader[:], maxVarint, []byte{0x08}, []byte("abcdefgh")),
 	},
 }
 
-// Input that is not the encoding of a snapshot. A slice is all of the input, so one
-// that ends inside of a varint cannot be parsed, whereas a stream that ends there
-// has ended unexpectedly; and only a stream can be at a clean EOF.
+// An encoding that a snapshot cannot be decoded from, which is inside of a frame of
+// its size, so all of it is unmarshaled and read: ReadFrom returns the same error as
+// UnmarshalBinary, except that io.EOF, which is the end of the frame and not of the
+// stream, is io.ErrUnexpectedEOF. The snapshot that is decoded into is not modified.
 var snapshotInvalid = []struct {
-	name string
-	data []byte
-	// The error that UnmarshalBinary returns for the data.
+	name    string
+	data    []byte
 	wantErr error
-	// The error that ReadFrom returns and the number of bytes that it reads first.
-	readErr error
-	readN   int64
 }{
 	{
-		name:    "nil input",
+		name:    "no encoding",
 		data:    nil,
-		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.EOF,
-		readN:   0,
-	},
-	{
-		name:    "empty input",
-		data:    []byte{},
-		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.EOF,
-		readN:   0,
-	},
-	{
-		name:    "single byte",
-		data:    []byte{0x00},
-		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   1,
-	},
-	{
-		name:    "leader one byte short",
-		data:    seqLeader[:15],
-		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   15,
+		wantErr: io.EOF,
 	},
 	{
 		name:    "missing term",
-		data:    seqLeader[:],
-		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   16,
+		data:    []byte{v1},
+		wantErr: io.EOF,
 	},
 	{
 		name:    "missing index",
-		data:    wire(seqLeader[:], []byte{0x01}),
+		data:    []byte{v1, 0x01},
+		wantErr: io.EOF,
+	},
+	{
+		name:    "missing leader",
+		data:    []byte{v1, 0x01, 0x02},
+		wantErr: io.EOF,
+	},
+	{
+		name:    "single byte of the leader",
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:1]),
 		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   17,
+	},
+	{
+		name:    "leader one byte short",
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:15]),
+		wantErr: io.ErrUnexpectedEOF,
 	},
 	{
 		name:    "missing timestamp",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02}),
-		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   18,
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:]),
+		wantErr: io.EOF,
 	},
 	{
 		name:    "missing data length",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02, 0x03}),
-		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   19,
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06}),
+		wantErr: io.EOF,
 	},
 	{
 		name:    "truncated term varint",
-		data:    wire(seqLeader[:], []byte{0x80}),
-		wantErr: ErrParseHeader,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   17,
+		data:    []byte{v1, 0x80},
+		wantErr: lani.ErrParseVarInt,
 	},
 	{
 		name:    "truncated index varint",
-		data:    wire(seqLeader[:], []byte{0x01, 0x80}),
-		wantErr: ErrParseHeader,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   18,
+		data:    []byte{v1, 0x01, 0x80},
+		wantErr: lani.ErrParseVarInt,
 	},
 	{
 		name:    "truncated timestamp varint",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02, 0x80}),
-		wantErr: ErrParseHeader,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   19,
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x80}),
+		wantErr: lani.ErrParseVarInt,
 	},
 	{
 		name:    "truncated data length varint",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0xff}),
-		wantErr: ErrParseHeader,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   20,
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0xff}),
+		wantErr: lani.ErrNoLength,
 	},
 	{
 		name:    "term overflows uint64",
-		data:    wire(seqLeader[:], overflowVarint, []byte{0x02, 0x03, 0x00}),
-		wantErr: ErrParseHeader,
-		readErr: ErrParseHeader,
-		readN:   26,
+		data:    wire([]byte{v1}, overflowVarint, []byte{0x02}, seqLeader[:], []byte{0x06, 0x00}),
+		wantErr: lani.ErrParseVarInt,
 	},
 	{
 		name:    "index overflows uint64",
-		data:    wire(seqLeader[:], []byte{0x01}, overflowVarint, []byte{0x03, 0x00}),
-		wantErr: ErrParseHeader,
-		readErr: ErrParseHeader,
-		readN:   27,
+		data:    wire([]byte{v1, 0x01}, overflowVarint, seqLeader[:], []byte{0x06, 0x00}),
+		wantErr: lani.ErrParseVarInt,
 	},
 	{
-		name:    "timestamp overflows uint64",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02}, overflowVarint, []byte{0x00}),
-		wantErr: ErrParseHeader,
-		readErr: ErrParseHeader,
-		readN:   28,
+		name:    "timestamp overflows int64",
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], overflowVarint, []byte{0x00}),
+		wantErr: lani.ErrParseVarInt,
 	},
 	{
 		name:    "data length overflows uint64",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02, 0x03}, overflowVarint, []byte("abc")),
-		wantErr: ErrParseHeader,
-		readErr: ErrParseHeader,
-		readN:   29,
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06}, overflowVarint, []byte("abc")),
+		wantErr: lani.ErrNoLength,
 	},
 	{
 		name:    "varint longer than max length",
-		data:    wire(seqLeader[:], bytes.Repeat([]byte{0x80}, 11), []byte{0x01, 0x02, 0x03, 0x00}),
-		wantErr: ErrParseHeader,
-		readErr: ErrParseHeader,
-		readN:   26,
+		data:    wire([]byte{v1}, bytes.Repeat([]byte{0x80}, 11), []byte{0x01, 0x02}, seqLeader[:], []byte{0x06, 0x00}),
+		wantErr: lani.ErrParseVarInt,
 	},
 	{
 		name:    "data shorter than declared length",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x05, 'a', 'b'}),
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x05, 'a', 'b'}),
 		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   22,
 	},
 	{
 		name:    "data missing entirely",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x05}),
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x05}),
 		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   20,
 	},
 	{
 		name:    "declared length is max uint64",
-		data:    wire(seqLeader[:], []byte{0x01, 0x02, 0x03}, maxVarint, []byte("abc")),
+		data:    wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06}, maxVarint, []byte("abc")),
 		wantErr: io.ErrUnexpectedEOF,
-		readErr: io.ErrUnexpectedEOF,
-		readN:   32,
+	},
+
+	// The version is checked before anything else is decoded, so a snapshot that is
+	// valid in every other way cannot be decoded as another version.
+	{
+		name:    "version zero",
+		data:    wire([]byte{0x00, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'}),
+		wantErr: ErrEncodingVersion,
+	},
+	{
+		name:    "next version",
+		data:    wire([]byte{0x02, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'}),
+		wantErr: ErrEncodingVersion,
+	},
+	{
+		name:    "last version",
+		data:    wire([]byte{0xff, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'}),
+		wantErr: ErrEncodingVersion,
+	},
+	{
+		name:    "another version and nothing else",
+		data:    []byte{0x02},
+		wantErr: ErrEncodingVersion,
+	},
+	{
+		name:    "another version before an invalid varint",
+		data:    wire([]byte{0x02}, overflowVarint, []byte{0x02}, seqLeader[:], []byte{0x06, 0x00}),
+		wantErr: ErrEncodingVersion,
 	},
 }
 
@@ -474,21 +484,27 @@ func TestSnapshotIsZero(t *testing.T) {
 }
 
 func TestSnapshotSize(t *testing.T) {
-	// The size is the 16 bytes of the leader and four max length varints, 56 bytes,
-	// plus the length of the data.
+	// The size is exactly the number of bytes that the snapshot is encoded in: a byte
+	// for the version, the 16 bytes of the leader, the varints of the term, the index,
+	// the created timestamp, and the length of the data, and then the data. It is
+	// counted by hand here: the created timestamp is 9 bytes.
 	tests := []struct {
 		name     string
 		snapshot Snapshot
 		want     int
 	}{
-		{name: "zero value", snapshot: Snapshot{}, want: 56},
-		{name: "nil data", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created}, want: 56},
-		{name: "empty data", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: []byte{}}, want: 56},
-		{name: "small data", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: []byte("set foo=bar")}, want: 67},
-		{name: "multi byte data length", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: make([]byte, 200)}, want: 256},
-		{name: "max term and index", snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: created, Data: []byte{0xff}}, want: 57},
-		{name: "longest header without data", snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: beforeEpoch}, want: 56},
-		{name: "longest header with data", snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: beforeEpoch, Data: []byte("abcdefgh")}, want: 64},
+		{name: "zero value", snapshot: Snapshot{}, want: 21},
+		{name: "no timestamp", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Data: []byte("a")}, want: 22},
+		{name: "nil data", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created}, want: 29},
+		{name: "empty data", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: []byte{}}, want: 29},
+		{name: "small data", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: []byte("set foo=bar")}, want: 40},
+		{name: "longest single byte varints", snapshot: Snapshot{Term: 127, Index: 127, Leader: seqLeader, Created: time.Unix(0, 63), Data: make([]byte, 127)}, want: 148},
+		{name: "shortest two byte varints", snapshot: Snapshot{Term: 128, Index: 128, Leader: seqLeader, Created: time.Unix(0, 64), Data: make([]byte, 128)}, want: 153},
+		{name: "multi byte data length", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: make([]byte, 200)}, want: 230},
+		{name: "max term and index", snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: created, Data: []byte{0xff}}, want: 48},
+		{name: "timestamp before the epoch", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: beforeEpoch, Data: []byte("a")}, want: 22},
+		{name: "longest header without data", snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: minCreated}, want: 48},
+		{name: "longest header with data", snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: maxCreated, Data: []byte("abcdefgh")}, want: 56},
 	}
 
 	for _, tc := range tests {
@@ -498,24 +514,30 @@ func TestSnapshotSize(t *testing.T) {
 				t.Fatalf("unexpected size: want %d, got %d", tc.want, size)
 			}
 
-			// The size is the maximum for the snapshot: its encoding never exceeds it.
+			// The size is written before the snapshot is encoded, so the snapshot
+			// must be encoded in exactly that many bytes: no more and no fewer.
+			encoder := lani.NewEncoder(nil)
+			n, err := tc.snapshot.Encode(encoder)
+			if err != nil {
+				t.Fatalf("could not encode snapshot: %v", err)
+			}
+
+			if n != size {
+				t.Errorf("unexpected number of bytes reported by encode: want %d, got %d", size, n)
+			}
+
+			if encoded := len(encoder.Bytes()); encoded != size {
+				t.Errorf("unexpected number of bytes encoded: want %d, got %d", size, encoded)
+			}
+
+			// The snapshot is marshaled as a frame: its size and then its encoding.
 			data, err := tc.snapshot.MarshalBinary()
 			if err != nil {
 				t.Fatalf("could not marshal snapshot: %v", err)
 			}
 
-			if len(data) > size {
-				t.Errorf("encoding is larger than the size: %d bytes encoded, size %d", len(data), size)
-			}
-
-			// A buffer of the size must always be large enough to marshal into,
-			// and it is the smallest buffer that is guaranteed to be.
-			if _, err := tc.snapshot.MarshalBinaryTo(make([]byte, size)); err != nil {
-				t.Errorf("could not marshal snapshot into a buffer of its size: %v", err)
-			}
-
-			if _, err := tc.snapshot.MarshalBinaryTo(make([]byte, size-1)); !errors.Is(err, io.ErrShortBuffer) {
-				t.Errorf("unexpected error for a buffer smaller than the size: want %v, got %v", io.ErrShortBuffer, err)
+			if want := len(binary.AppendUvarint(nil, uint64(size))) + size; len(data) != want {
+				t.Errorf("unexpected length of the marshaled snapshot: want %d, got %d", want, len(data))
 			}
 		})
 	}
@@ -768,6 +790,88 @@ func TestSnapshotCompareSort(t *testing.T) {
 	}
 }
 
+func TestSnapshotEncode(t *testing.T) {
+	for _, tc := range snapshotEncodings {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := cloneSnapshot(tc.snapshot)
+
+			// The snapshot is encoded without a frame, after whatever the encoder
+			// already holds, as it is when it is a field of another encoding.
+			prefix := []byte("prefix")
+			encoder := lani.NewEncoder(nil)
+			if _, err := encoder.EncodeFixed(prefix); err != nil {
+				t.Fatalf("could not encode prefix: %v", err)
+			}
+
+			n, err := tc.snapshot.Encode(encoder)
+			if err != nil {
+				t.Fatalf("could not encode snapshot: %v", err)
+			}
+
+			if n != len(tc.want) {
+				t.Errorf("unexpected number of bytes reported: want %d, got %d", len(tc.want), n)
+			}
+
+			if want, got := wire(prefix, tc.want), encoder.Bytes(); !bytes.Equal(got, want) {
+				t.Errorf("unexpected encoding:\nwant %x\ngot  %x", want, got)
+			}
+
+			// Encoding must not modify the snapshot.
+			assertSnapshotEqual(t, &orig, &tc.snapshot)
+		})
+	}
+}
+
+func TestSnapshotDecode(t *testing.T) {
+	for _, tc := range snapshotEncodings {
+		t.Run(tc.name, func(t *testing.T) {
+			// The snapshot is decoded without a frame and is followed by a byte that
+			// belongs to whatever is decoded after it, which must not be decoded.
+			data := wire(tc.want, []byte{0x2a})
+			orig := bytes.Clone(data)
+
+			// Every field of a snapshot that is decoded into must be replaced.
+			got := priorSnapshot()
+			decoder := lani.NewDecoder(data)
+			if err := got.Decode(decoder); err != nil {
+				t.Fatalf("could not decode snapshot: %v", err)
+			}
+
+			assertSnapshotEqual(t, &tc.snapshot, &got)
+
+			if c, err := decoder.DecodeByte(); err != nil || c != 0x2a {
+				t.Errorf("unexpected byte decoded after the snapshot: want 0x2a, got %#02x (%v)", c, err)
+			}
+
+			if _, err := decoder.DecodeByte(); !errors.Is(err, io.EOF) {
+				t.Errorf("expected all of the data to be decoded, got %v", err)
+			}
+
+			// Decoding must not modify the input.
+			if !bytes.Equal(data, orig) {
+				t.Errorf("input was modified by decoding: want %x, got %x", orig, data)
+			}
+		})
+	}
+}
+
+func TestSnapshotDecodeInvalid(t *testing.T) {
+	for _, tc := range snapshotInvalid {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := priorSnapshot()
+			got := priorSnapshot()
+
+			err := got.Decode(lani.NewDecoder(tc.data))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("unexpected error: want %v, got %v", tc.wantErr, err)
+			}
+
+			// A snapshot that could not be decoded must not be modified.
+			assertSnapshotEqual(t, &prior, &got)
+		})
+	}
+}
+
 func TestSnapshotMarshalBinary(t *testing.T) {
 	for _, tc := range snapshotEncodings {
 		t.Run(tc.name, func(t *testing.T) {
@@ -776,10 +880,70 @@ func TestSnapshotMarshalBinary(t *testing.T) {
 				t.Fatalf("could not marshal snapshot: %v", err)
 			}
 
-			// The output must be exactly the encoding with no padding after it.
+			// The output must be exactly the frame with no padding after it.
+			if want := frame(tc.want); !bytes.Equal(got, want) {
+				t.Errorf("unexpected encoding:\nwant %x\ngot  %x", want, got)
+			}
+		})
+	}
+}
+
+func TestSnapshotMarshalBinaryFrame(t *testing.T) {
+	// These are written out in full, with the size of the frame, so that the bytes
+	// that are stored for a snapshot are in these tests without any of them computed.
+	tests := []struct {
+		name     string
+		snapshot Snapshot
+		want     []byte
+	}{
+		{
+			name:     "zero value",
+			snapshot: Snapshot{},
+			want: []byte{
+				0x15, 0x01, 0x00, 0x00,
+				0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+				0x00, 0x00,
+			},
+		},
+		{
+			name:     "snapshot",
+			snapshot: Snapshot{Term: 7, Index: 42, Leader: seqLeader, Created: created, Data: []byte("hello")},
+			want: []byte{
+				0x22, 0x01, 0x07, 0x2a,
+				0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+				0xaa, 0x8c, 0xc7, 0xf6, 0xf9, 0x9b, 0xeb, 0xec, 0x31,
+				0x05, 'h', 'e', 'l', 'l', 'o',
+			},
+		},
+		{
+			name:     "two byte frame size",
+			snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 3), Data: bytes.Repeat([]byte{0xab}, 200)},
+			want: wire(
+				[]byte{0xde, 0x01, 0x01, 0x01, 0x02},
+				[]byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f},
+				[]byte{0x06, 0xc8, 0x01},
+				bytes.Repeat([]byte{0xab}, 200),
+			),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.snapshot.MarshalBinary()
+			if err != nil {
+				t.Fatalf("could not marshal snapshot: %v", err)
+			}
+
 			if !bytes.Equal(got, tc.want) {
 				t.Errorf("unexpected encoding:\nwant %x\ngot  %x", tc.want, got)
 			}
+
+			var snapshot Snapshot
+			if err := snapshot.UnmarshalBinary(tc.want); err != nil {
+				t.Fatalf("could not unmarshal snapshot: %v", err)
+			}
+
+			assertSnapshotEqual(t, &tc.snapshot, &snapshot)
 		})
 	}
 }
@@ -815,106 +979,81 @@ func TestSnapshotMarshalBinaryPreservesData(t *testing.T) {
 	assertSnapshotEqual(t, &Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: []byte("abc")}, &snapshot)
 }
 
-func TestSnapshotMarshalBinaryTo(t *testing.T) {
-	snapshots := []struct {
-		name     string
-		snapshot Snapshot
-		want     []byte
-	}{
-		{
-			name:     "short header",
-			snapshot: Snapshot{Term: 7, Index: 42, Leader: seqLeader, Created: epoch, Data: []byte("hello")},
-			want:     wire(seqLeader[:], []byte{0x07, 0x2a, 0x00, 0x05, 'h', 'e', 'l', 'l', 'o'}),
-		},
-		{
-			name:     "longest header",
-			snapshot: Snapshot{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: beforeEpoch, Data: []byte("hello")},
-			want:     wire(maxLeader[:], maxVarint, maxVarint, maxVarint, []byte{0x05, 'h', 'e', 'l', 'l', 'o'}),
-		},
-	}
-
-	// The buffers are sized from the size that guarantees the snapshot can be
-	// marshaled into them: snapshotBaseSize plus the data length.
-	buffers := []struct {
+func TestSnapshotUnrepresentableTime(t *testing.T) {
+	// Zero is the encoding of the zero time, so the Unix epoch, which is zero
+	// nanoseconds, cannot be encoded, and nor can a timestamp whose nanoseconds
+	// since the epoch overflow an int64. Every encoder must return an error for them
+	// rather than write a timestamp that is decoded as another one.
+	tests := []struct {
 		name    string
-		buf     func(required int) []byte
-		wantErr error
+		created time.Time
 	}{
-		{
-			name:    "nil buffer",
-			buf:     func(int) []byte { return nil },
-			wantErr: io.ErrShortBuffer,
-		},
-		{
-			name:    "empty buffer",
-			buf:     func(int) []byte { return []byte{} },
-			wantErr: io.ErrShortBuffer,
-		},
-		{
-			name:    "buffer fits data but not header",
-			buf:     func(n int) []byte { return bytes.Repeat([]byte{0xaa}, n-snapshotBaseSize) },
-			wantErr: io.ErrShortBuffer,
-		},
-		{
-			name:    "buffer one byte short",
-			buf:     func(n int) []byte { return bytes.Repeat([]byte{0xaa}, n-1) },
-			wantErr: io.ErrShortBuffer,
-		},
-		{
-			name: "buffer exact size",
-			buf:  func(n int) []byte { return bytes.Repeat([]byte{0xaa}, n) },
-		},
-		{
-			name: "buffer larger than required",
-			buf:  func(n int) []byte { return bytes.Repeat([]byte{0xaa}, 2*n) },
-		},
+		{name: "unix epoch", created: epoch},
+		{name: "unix epoch in another time zone", created: epoch.In(time.FixedZone("CST", -6*60*60))},
+		{name: "a nanosecond before the earliest timestamp", created: minCreated.Add(-time.Nanosecond)},
+		{name: "a nanosecond after the latest timestamp", created: maxCreated.Add(time.Nanosecond)},
+		{name: "year 1", created: time.Date(1, time.January, 2, 0, 0, 0, 0, time.UTC)},
+		{name: "year 9999", created: time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC)},
 	}
 
-	for _, tc := range snapshots {
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, bc := range buffers {
-				t.Run(bc.name, func(t *testing.T) {
-					buf := bc.buf(snapshotBaseSize + len(tc.snapshot.Data))
-					orig := bytes.Clone(buf)
+			snapshot := Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: tc.created, Data: []byte("abc")}
 
-					n, err := tc.snapshot.MarshalBinaryTo(buf)
-					if !errors.Is(err, bc.wantErr) {
-						t.Fatalf("unexpected error: want %v, got %v", bc.wantErr, err)
-					}
+			t.Run("encode", func(t *testing.T) {
+				if _, err := snapshot.Encode(lani.NewEncoder(nil)); !errors.Is(err, lani.ErrUnrepresentableTime) {
+					t.Fatalf("unexpected error: want %v, got %v", lani.ErrUnrepresentableTime, err)
+				}
+			})
 
-					if bc.wantErr != nil {
-						if n != 0 {
-							t.Errorf("expected no bytes written on error, got %d", n)
-						}
+			t.Run("marshal", func(t *testing.T) {
+				data, err := snapshot.MarshalBinary()
+				if !errors.Is(err, lani.ErrUnrepresentableTime) {
+					t.Fatalf("unexpected error: want %v, got %v", lani.ErrUnrepresentableTime, err)
+				}
 
-						// A failed marshal must not write to the buffer.
-						if !bytes.Equal(buf, orig) {
-							t.Errorf("buffer was modified on error: want %x, got %x", orig, buf)
-						}
-						return
-					}
+				if data != nil {
+					t.Errorf("expected nil data on error, got %x", data)
+				}
+			})
 
-					if n != len(tc.want) {
-						t.Fatalf("unexpected number of bytes written: want %d, got %d", len(tc.want), n)
-					}
+			t.Run("append", func(t *testing.T) {
+				buf := filled(4, 128)
+				orig := bytes.Clone(buf)
 
-					if !bytes.Equal(buf[:n], tc.want) {
-						t.Errorf("unexpected encoding:\nwant %x\ngot  %x", tc.want, buf[:n])
-					}
+				got, err := snapshot.AppendBinary(buf)
+				if !errors.Is(err, lani.ErrUnrepresentableTime) {
+					t.Fatalf("unexpected error: want %v, got %v", lani.ErrUnrepresentableTime, err)
+				}
 
-					// Bytes after the encoding belong to the caller and must not be modified.
-					if !bytes.Equal(buf[n:], orig[n:]) {
-						t.Errorf("buffer was modified after the encoding: want %x, got %x", orig[n:], buf[n:])
-					}
-				})
-			}
+				if got != nil {
+					t.Errorf("expected nil slice on error, got %x", got)
+				}
+
+				// A failed append must not mutate any bytes within b[:len(b)].
+				if !bytes.Equal(buf, orig) {
+					t.Errorf("buffer was modified on error: want %x, got %x", orig, buf)
+				}
+			})
+
+			t.Run("write", func(t *testing.T) {
+				var buf bytes.Buffer
+				n, err := snapshot.WriteTo(&buf)
+				if !errors.Is(err, lani.ErrUnrepresentableTime) {
+					t.Fatalf("unexpected error: want %v, got %v", lani.ErrUnrepresentableTime, err)
+				}
+
+				if n != 0 || buf.Len() != 0 {
+					t.Errorf("expected nothing to be written, got %d bytes reported and %d bytes written", n, buf.Len())
+				}
+			})
 		})
 	}
 }
 
 func TestSnapshotAppendBinary(t *testing.T) {
-	// The buffers are sized from the spare capacity that guarantees the snapshot
-	// can be appended without allocating: snapshotBaseSize plus the data length.
+	// The buffers are sized from the spare capacity that the snapshot is appended to
+	// without allocating: exactly the length of its frame.
 	buffers := []struct {
 		name string
 		buf  func(required int) []byte
@@ -936,6 +1075,8 @@ func TestSnapshotAppendBinary(t *testing.T) {
 
 	for _, tc := range snapshotEncodings {
 		t.Run(tc.name, func(t *testing.T) {
+			encoded := frame(tc.want)
+
 			marshaled, err := tc.snapshot.MarshalBinary()
 			if err != nil {
 				t.Fatalf("could not marshal snapshot: %v", err)
@@ -943,7 +1084,7 @@ func TestSnapshotAppendBinary(t *testing.T) {
 
 			for _, bc := range buffers {
 				t.Run(bc.name, func(t *testing.T) {
-					buf := bc.buf(snapshotBaseSize + len(tc.snapshot.Data))
+					buf := bc.buf(len(encoded))
 					orig := bytes.Clone(buf)
 
 					got, err := tc.snapshot.AppendBinary(buf)
@@ -957,8 +1098,8 @@ func TestSnapshotAppendBinary(t *testing.T) {
 					}
 
 					// The result must be the original buffer followed by exactly
-					// the encoding, with no padding after it.
-					if want := wire(orig, tc.want); !bytes.Equal(got, want) {
+					// the frame, with no padding after it.
+					if want := wire(orig, encoded); !bytes.Equal(got, want) {
 						t.Fatalf("unexpected result:\nwant %x\ngot  %x", want, got)
 					}
 
@@ -967,9 +1108,10 @@ func TestSnapshotAppendBinary(t *testing.T) {
 						t.Errorf("appended bytes do not match MarshalBinary:\nwant %x\ngot  %x", marshaled, got[len(orig):])
 					}
 
-					// A larger slice must only be allocated if necessary.
-					if bc.inPlace && !sameArray(got, buf) {
-						t.Errorf("expected the snapshot to be appended in place, got a new allocation")
+					// A larger slice must be allocated if and only if the frame
+					// does not fit in the spare capacity of the buffer.
+					if inPlace := sameArray(got, buf); inPlace != bc.inPlace {
+						t.Errorf("unexpected append in place: want %t, got %t", bc.inPlace, inPlace)
 					}
 				})
 			}
@@ -988,9 +1130,9 @@ func TestSnapshotAppendBinarySequence(t *testing.T) {
 				t.Fatalf("could not append snapshot %d: %v", i, err)
 			}
 
-			// Every append must extend the buffer by exactly one encoding and
-			// leave the snapshots appended before it intact.
-			if want = append(want, tc.want...); !bytes.Equal(buf, want) {
+			// Every append must extend the buffer by exactly one frame and leave
+			// the snapshots appended before it intact.
+			if want = append(want, frame(tc.want)...); !bytes.Equal(buf, want) {
 				t.Fatalf("unexpected buffer after appending snapshot %d:\nwant %x\ngot  %x", i, want, buf)
 			}
 		}
@@ -999,16 +1141,25 @@ func TestSnapshotAppendBinarySequence(t *testing.T) {
 
 	buf := appendAll(t, nil)
 
-	// The snapshots must be decodable back out of the buffer in order.
-	offset := 0
+	// The snapshots must be decodable back out of the buffer in order: each one from
+	// the bytes of its frame, and one after another from a stream of the buffer.
+	offset, src := 0, bytes.NewReader(buf)
 	for i, tc := range snapshotEncodings {
+		length := len(frame(tc.want))
+
 		got := priorSnapshot()
-		if err := got.UnmarshalBinary(buf[offset:]); err != nil {
+		if err := got.UnmarshalBinary(buf[offset : offset+length]); err != nil {
 			t.Fatalf("could not unmarshal snapshot %d: %v", i, err)
 		}
-
 		assertSnapshotEqual(t, &tc.snapshot, &got)
-		offset += len(tc.want)
+
+		got = priorSnapshot()
+		if n, err := got.ReadFrom(src); err != nil || n != int64(length) {
+			t.Fatalf("could not read snapshot %d: read %d of %d bytes: %v", i, n, length, err)
+		}
+		assertSnapshotEqual(t, &tc.snapshot, &got)
+
+		offset += length
 	}
 
 	// Truncating the buffer for reuse must append the same bytes without
@@ -1064,69 +1215,159 @@ func TestSnapshotAppendBinaryPreservesData(t *testing.T) {
 }
 
 func TestSnapshotUnmarshalBinary(t *testing.T) {
-	// Bytes that follow the snapshot would change it if any were decoded.
-	trailing := []byte{0x00, 0x00, 0xff}
-
-	inputs := []struct {
-		name  string
-		input func(encoded []byte) []byte
-	}{
-		{name: "exact input", input: func(encoded []byte) []byte { return bytes.Clone(encoded) }},
-		{name: "trailing bytes are ignored", input: func(encoded []byte) []byte { return wire(encoded, trailing) }},
-	}
-
 	for _, tc := range snapshotEncodings {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, ic := range inputs {
-				t.Run(ic.name, func(t *testing.T) {
-					data := ic.input(tc.want)
-					orig := bytes.Clone(data)
+			data := frame(tc.want)
+			orig := bytes.Clone(data)
 
-					// Every field of a snapshot that is decoded into must be replaced.
-					got := priorSnapshot()
-					if err := got.UnmarshalBinary(data); err != nil {
-						t.Fatalf("could not unmarshal snapshot: %v", err)
-					}
+			// Every field of a snapshot that is decoded into must be replaced.
+			got := priorSnapshot()
+			if err := got.UnmarshalBinary(data); err != nil {
+				t.Fatalf("could not unmarshal snapshot: %v", err)
+			}
 
-					// Decoding must not modify the input.
-					if !bytes.Equal(data, orig) {
-						t.Errorf("input was modified by unmarshaling: want %x, got %x", orig, data)
-					}
+			// Decoding must not modify the input.
+			if !bytes.Equal(data, orig) {
+				t.Errorf("input was modified by unmarshaling: want %x, got %x", orig, data)
+			}
 
-					assertSnapshotEqual(t, &tc.snapshot, &got)
-				})
+			assertSnapshotEqual(t, &tc.snapshot, &got)
+
+			// The time zone is not encoded, so a timestamp is decoded in UTC.
+			if !got.Created.IsZero() && got.Created.Location() != time.UTC {
+				t.Errorf("expected the timestamp to be decoded in UTC, got %s", got.Created.Location())
 			}
 		})
 	}
 }
 
 func TestSnapshotUnmarshalBinaryInvalid(t *testing.T) {
-	for _, tc := range snapshotInvalid {
-		t.Run(tc.name, func(t *testing.T) {
-			orig := bytes.Clone(tc.data)
+	check := func(t *testing.T, data []byte, wantErr error) {
+		t.Helper()
+		orig := bytes.Clone(data)
 
-			prior := priorSnapshot()
-			got := priorSnapshot()
+		prior := priorSnapshot()
+		got := priorSnapshot()
 
-			err := got.UnmarshalBinary(tc.data)
-			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("unexpected error: want %v, got %v", tc.wantErr, err)
-			}
+		err := got.UnmarshalBinary(data)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("unexpected error: want %v, got %v", wantErr, err)
+		}
 
-			// Decoding must not modify the input when it fails either.
-			if !bytes.Equal(tc.data, orig) {
-				t.Errorf("input was modified by unmarshaling: want %x, got %x", orig, tc.data)
-			}
+		// Decoding must not modify the input when it fails either.
+		if !bytes.Equal(data, orig) {
+			t.Errorf("input was modified by unmarshaling: want %x, got %x", orig, data)
+		}
 
-			// A snapshot that could not be decoded must not be modified.
-			assertSnapshotEqual(t, &prior, &got)
-		})
+		// A snapshot that could not be decoded must not be modified.
+		assertSnapshotEqual(t, &prior, &got)
 	}
+
+	t.Run("frame", func(t *testing.T) {
+		for _, tc := range invalidFrames(wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'})) {
+			t.Run(tc.name, func(t *testing.T) {
+				check(t, tc.data, tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("encoding", func(t *testing.T) {
+		for _, tc := range snapshotInvalid {
+			t.Run(tc.name, func(t *testing.T) {
+				check(t, frame(tc.data), tc.wantErr)
+			})
+		}
+	})
+}
+
+func TestSnapshotTrailingData(t *testing.T) {
+	encoding := wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'})
+	want := Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 3), Data: []byte("abc")}
+
+	// Bytes that would be decoded as another snapshot, or as part of this one, if
+	// they were not rejected.
+	trailing := [][]byte{{0x00}, {0xff}, {0x00, 0x00, 0xff}, encoding, frame(encoding)}
+
+	// The data that is unmarshaled must be exactly one frame: the bytes that follow
+	// it are found before any of it is decoded, so the snapshot is not modified.
+	t.Run("after the frame", func(t *testing.T) {
+		for i, extra := range trailing {
+			t.Run(fmt.Sprintf("trailing %d", i), func(t *testing.T) {
+				prior := priorSnapshot()
+				got := priorSnapshot()
+
+				err := got.UnmarshalBinary(wire(frame(encoding), extra))
+				if !errors.Is(err, lani.ErrTrailingData) {
+					t.Fatalf("unexpected error: want %v, got %v", lani.ErrTrailingData, err)
+				}
+
+				assertSnapshotEqual(t, &prior, &got)
+			})
+		}
+	})
+
+	// A stream is one frame after another, so the bytes that follow a frame are
+	// left in the reader and are not an error.
+	t.Run("after the frame in a stream", func(t *testing.T) {
+		for i, extra := range trailing {
+			t.Run(fmt.Sprintf("trailing %d", i), func(t *testing.T) {
+				src := bytes.NewReader(wire(frame(encoding), extra))
+
+				got := priorSnapshot()
+				n, err := got.ReadFrom(src)
+				if err != nil {
+					t.Fatalf("could not read snapshot: %v", err)
+				}
+
+				if want := int64(len(frame(encoding))); n != want {
+					t.Errorf("unexpected number of bytes read: want %d, got %d", want, n)
+				}
+
+				if src.Len() != len(extra) {
+					t.Errorf("expected %d bytes to be left in the reader, got %d", len(extra), src.Len())
+				}
+
+				assertSnapshotEqual(t, &want, &got)
+			})
+		}
+	})
+
+	// The frame must be exactly one encoding: bytes that remain inside of it after
+	// the snapshot is decoded are an error, and all of the frame is read from a
+	// stream. They are only found once the snapshot has been decoded from the frame,
+	// but the snapshot that was decoded is rejected with them: the snapshot is not
+	// modified.
+	t.Run("inside of the frame", func(t *testing.T) {
+		for i, extra := range trailing {
+			t.Run(fmt.Sprintf("trailing %d", i), func(t *testing.T) {
+				data := frame(encoding, extra)
+				prior := priorSnapshot()
+
+				got := priorSnapshot()
+				if err := got.UnmarshalBinary(data); !errors.Is(err, lani.ErrTrailingData) {
+					t.Fatalf("unexpected error unmarshaling: want %v, got %v", lani.ErrTrailingData, err)
+				}
+
+				assertSnapshotEqual(t, &prior, &got)
+
+				got = priorSnapshot()
+				n, err := got.ReadFrom(bytes.NewReader(data))
+				if !errors.Is(err, lani.ErrTrailingData) {
+					t.Fatalf("unexpected error reading: want %v, got %v", lani.ErrTrailingData, err)
+				}
+
+				if n != int64(len(data)) {
+					t.Errorf("unexpected number of bytes read: want %d, got %d", len(data), n)
+				}
+
+				assertSnapshotEqual(t, &prior, &got)
+			})
+		}
+	})
 }
 
 func TestSnapshotUnmarshalBinaryCopiesData(t *testing.T) {
-	// Trailing bytes would be reachable through the capacity of an aliased slice.
-	data := wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x03, 'a', 'b', 'c', 'x', 'y'})
+	data := frame([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'})
 	orig := bytes.Clone(data)
 
 	var snapshot Snapshot
@@ -1157,28 +1398,18 @@ func TestSnapshotUnmarshalBinaryCopiesData(t *testing.T) {
 	assertSnapshotEqual(t, &Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: time.Unix(0, 3), Data: []byte{0xee, 0xee, 0xee}}, &snapshot)
 }
 
-// A snapshot must decode the same however the reader delivers its bytes. None of
-// these readers buffer, so the source records exactly what was read from it.
-var snapshotReaders = []struct {
-	name string
-	wrap func(io.Reader) io.Reader
-}{
-	{name: "whole reads", wrap: func(r io.Reader) io.Reader { return r }},
-	{name: "half reads", wrap: iotest.HalfReader},
-	{name: "one byte reads", wrap: iotest.OneByteReader},
-}
-
 func TestSnapshotReadFrom(t *testing.T) {
-	// Continuation bytes would change the header if any were read as part of it.
-	trailing := bytes.Repeat([]byte{0xff}, 2*snapshotBaseSize)
+	// Continuation bytes would change the frame if any were read as part of it.
+	trailing := bytes.Repeat([]byte{0xff}, 32)
 
 	for _, tc := range snapshotEncodings {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, rc := range snapshotReaders {
+			for _, rc := range streamReaders {
 				t.Run(rc.name, func(t *testing.T) {
 					// The snapshot is followed by more of the stream, which must be
 					// left in the reader for whatever reads from it next.
-					stream := wire(tc.want, trailing)
+					encoded := frame(tc.want)
+					stream := wire(encoded, trailing)
 
 					// Every field of a snapshot that is decoded into must be replaced.
 					got := priorSnapshot()
@@ -1189,8 +1420,8 @@ func TestSnapshotReadFrom(t *testing.T) {
 						t.Fatalf("could not read snapshot: %v", err)
 					}
 
-					if n != int64(len(tc.want)) {
-						t.Errorf("unexpected number of bytes read: want %d, got %d", len(tc.want), n)
+					if n != int64(len(encoded)) {
+						t.Errorf("unexpected number of bytes read: want %d, got %d", len(encoded), n)
 					}
 
 					if consumed := int64(len(stream) - src.Len()); consumed != n {
@@ -1205,33 +1436,85 @@ func TestSnapshotReadFrom(t *testing.T) {
 }
 
 func TestSnapshotReadFromInvalid(t *testing.T) {
-	for _, tc := range snapshotInvalid {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, rc := range snapshotReaders {
-				t.Run(rc.name, func(t *testing.T) {
-					prior := priorSnapshot()
-					got := priorSnapshot()
+	// Nothing is read after the bytes that show that the input is not a frame.
+	t.Run("frame", func(t *testing.T) {
+		for _, tc := range invalidFrames(wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'})) {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, rc := range streamReaders {
+					t.Run(rc.name, func(t *testing.T) {
+						prior := priorSnapshot()
+						got := priorSnapshot()
 
-					src := bytes.NewReader(tc.data)
-					n, err := got.ReadFrom(rc.wrap(src))
-					if !errors.Is(err, tc.readErr) {
-						t.Fatalf("unexpected error: want %v, got %v", tc.readErr, err)
-					}
+						src := bytes.NewReader(tc.data)
+						n, err := got.ReadFrom(rc.wrap(src))
+						if !errors.Is(err, tc.readErr) {
+							t.Fatalf("unexpected error: want %v, got %v", tc.readErr, err)
+						}
 
-					if n != tc.readN {
-						t.Errorf("unexpected number of bytes read: want %d, got %d", tc.readN, n)
-					}
+						if n != tc.readN {
+							t.Errorf("unexpected number of bytes read: want %d, got %d", tc.readN, n)
+						}
 
-					if consumed := int64(len(tc.data) - src.Len()); consumed != n {
-						t.Errorf("reported %d bytes read but consumed %d bytes from the reader", n, consumed)
-					}
+						if consumed := int64(len(tc.data) - src.Len()); consumed != n {
+							t.Errorf("reported %d bytes read but consumed %d bytes from the reader", n, consumed)
+						}
 
-					// A snapshot that could not be decoded must not be modified.
-					assertSnapshotEqual(t, &prior, &got)
-				})
-			}
-		})
-	}
+						// A snapshot that could not be decoded must not be modified.
+						assertSnapshotEqual(t, &prior, &got)
+					})
+				}
+			})
+		}
+	})
+
+	// All of a frame is read before its encoding is decoded, so a snapshot that
+	// cannot be decoded leaves the reader at the start of whatever follows it.
+	t.Run("encoding", func(t *testing.T) {
+		next := Snapshot{Term: 7, Index: 42, Leader: maxLeader, Created: created, Data: []byte("next")}
+		following, err := next.MarshalBinary()
+		if err != nil {
+			t.Fatalf("could not marshal snapshot: %v", err)
+		}
+
+		for _, tc := range snapshotInvalid {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, rc := range streamReaders {
+					t.Run(rc.name, func(t *testing.T) {
+						invalid := frame(tc.data)
+						stream := wire(invalid, following)
+
+						prior := priorSnapshot()
+						got := priorSnapshot()
+
+						src := bytes.NewReader(stream)
+						r := rc.wrap(src)
+
+						n, err := got.ReadFrom(r)
+						if wantErr := readError(tc.wantErr); !errors.Is(err, wantErr) {
+							t.Fatalf("unexpected error: want %v, got %v", wantErr, err)
+						}
+
+						if n != int64(len(invalid)) {
+							t.Errorf("unexpected number of bytes read: want %d, got %d", len(invalid), n)
+						}
+
+						if consumed := int64(len(stream) - src.Len()); consumed != n {
+							t.Errorf("reported %d bytes read but consumed %d bytes from the reader", n, consumed)
+						}
+
+						// A snapshot that could not be decoded must not be modified.
+						assertSnapshotEqual(t, &prior, &got)
+
+						if n, err = got.ReadFrom(r); err != nil || n != int64(len(following)) {
+							t.Fatalf("could not read the snapshot that follows: read %d of %d bytes: %v", n, len(following), err)
+						}
+
+						assertSnapshotEqual(t, &next, &got)
+					})
+				}
+			})
+		}
+	})
 }
 
 func TestSnapshotReadFromSequence(t *testing.T) {
@@ -1249,10 +1532,10 @@ func TestSnapshotReadFromSequence(t *testing.T) {
 		{Term: 1, Index: 2, Leader: maxLeader, Created: created.Add(time.Second)},
 		{Term: 300, Index: 16384, Leader: seqLeader, Data: bytes.Repeat([]byte{0xab}, 200)},
 		{Term: math.MaxUint64, Index: math.MaxUint64, Leader: maxLeader, Created: beforeEpoch, Data: []byte{0xff}},
-		{Term: 2, Index: 3, Leader: seqLeader, Created: created, Data: pattern(readChunk - 1)},
-		{Term: 2, Index: 4, Leader: seqLeader, Created: created, Data: pattern(readChunk)},
-		{Term: 2, Index: 5, Leader: seqLeader, Created: created, Data: pattern(readChunk + 1)},
-		{Term: 2, Index: 6, Leader: seqLeader, Created: created, Data: pattern(3*readChunk + 5)},
+		{Term: 2, Index: 3, Leader: seqLeader, Created: created, Data: pattern(frameChunk - 1)},
+		{Term: 2, Index: 4, Leader: seqLeader, Created: created, Data: pattern(frameChunk)},
+		{Term: 2, Index: 5, Leader: seqLeader, Created: created, Data: pattern(frameChunk + 1)},
+		{Term: 2, Index: 6, Leader: seqLeader, Created: created, Data: pattern(3*frameChunk + 5)},
 		{Term: 3, Index: 7, Created: maxCreated, Data: []byte("last")},
 	}
 
@@ -1265,77 +1548,82 @@ func TestSnapshotReadFromSequence(t *testing.T) {
 		}
 	}
 
-	// Every snapshot must be read back in order, each read leaving the reader at the
-	// start of the next snapshot and replacing the snapshot that was read before it.
-	src := bytes.NewReader(buf.Bytes())
+	for _, rc := range streamReaders {
+		t.Run(rc.name, func(t *testing.T) {
+			// Every snapshot must be read back in order, each read leaving the reader
+			// at the start of the next snapshot and replacing the snapshot that was
+			// read before it.
+			src := bytes.NewReader(buf.Bytes())
+			r := rc.wrap(src)
 
-	var got Snapshot
-	for i := range snapshots {
-		n, err := got.ReadFrom(src)
-		if err != nil {
-			t.Fatalf("could not read snapshot %d: %v", i, err)
-		}
+			var got Snapshot
+			for i := range snapshots {
+				n, err := got.ReadFrom(r)
+				if err != nil {
+					t.Fatalf("could not read snapshot %d: %v", i, err)
+				}
 
-		if n != sizes[i] {
-			t.Errorf("unexpected number of bytes read for snapshot %d: want %d, got %d", i, sizes[i], n)
-		}
+				if n != sizes[i] {
+					t.Errorf("unexpected number of bytes read for snapshot %d: want %d, got %d", i, sizes[i], n)
+				}
 
-		assertSnapshotEqual(t, &snapshots[i], &got)
+				assertSnapshotEqual(t, &snapshots[i], &got)
+			}
+
+			// The end of the stream is only a clean EOF on a snapshot boundary.
+			prior := priorSnapshot()
+			got = priorSnapshot()
+
+			n, err := got.ReadFrom(r)
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("unexpected error at the end of the stream: want %v, got %v", io.EOF, err)
+			}
+
+			if n != 0 {
+				t.Errorf("expected no bytes read at the end of the stream, got %d", n)
+			}
+
+			assertSnapshotEqual(t, &prior, &got)
+		})
 	}
-
-	// The end of the stream is only a clean EOF on a snapshot boundary.
-	prior := priorSnapshot()
-	got = priorSnapshot()
-
-	n, err := got.ReadFrom(src)
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("unexpected error at the end of the stream: want %v, got %v", io.EOF, err)
-	}
-
-	if n != 0 {
-		t.Errorf("expected no bytes read at the end of the stream, got %d", n)
-	}
-
-	assertSnapshotEqual(t, &prior, &got)
 }
 
 func TestSnapshotReadFromError(t *testing.T) {
 	tests := []struct {
-		name string
-		data []byte
+		name     string
+		snapshot Snapshot
 	}{
-		{name: "before the snapshot", data: nil},
-		{name: "in the leader", data: seqLeader[:5]},
-		{name: "before the term", data: seqLeader[:]},
-		{name: "in the term", data: wire(seqLeader[:], []byte{0x80})},
-		{name: "before the index", data: wire(seqLeader[:], []byte{0x01})},
-		{name: "in the index", data: wire(seqLeader[:], []byte{0x01, 0x80})},
-		{name: "before the timestamp", data: wire(seqLeader[:], []byte{0x01, 0x02})},
-		{name: "in the timestamp", data: wire(seqLeader[:], []byte{0x01, 0x02, 0x80})},
-		{name: "before the data length", data: wire(seqLeader[:], []byte{0x01, 0x02, 0x03})},
-		{name: "in the data length", data: wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x80})},
-		{name: "before the data", data: wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x05})},
-		{name: "in the data", data: wire(seqLeader[:], []byte{0x01, 0x02, 0x03, 0x05, 'a', 'b'})},
+		{name: "one byte frame size", snapshot: Snapshot{Term: 1, Index: 2, Leader: seqLeader, Created: created, Data: []byte("hello")}},
+		{name: "two byte frame size", snapshot: Snapshot{Term: 300, Index: 16384, Leader: maxLeader, Created: created, Data: bytes.Repeat([]byte{0xab}, 200)}},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			prior := priorSnapshot()
-			got := priorSnapshot()
-
-			// An error from the reader must be returned as it is, along with the
-			// number of bytes that were read before it.
-			r := io.MultiReader(bytes.NewReader(tc.data), iotest.ErrReader(io.ErrClosedPipe))
-			n, err := got.ReadFrom(r)
-			if !errors.Is(err, io.ErrClosedPipe) {
-				t.Fatalf("unexpected error: want %v, got %v", io.ErrClosedPipe, err)
+			data, err := tc.snapshot.MarshalBinary()
+			if err != nil {
+				t.Fatalf("could not marshal snapshot: %v", err)
 			}
 
-			if n != int64(len(tc.data)) {
-				t.Errorf("unexpected number of bytes read: want %d, got %d", len(tc.data), n)
-			}
+			// The reader fails before the snapshot and after every byte of it but the
+			// last: in the size of the frame and in every field of the snapshot.
+			for read := range len(data) {
+				prior := priorSnapshot()
+				got := priorSnapshot()
 
-			assertSnapshotEqual(t, &prior, &got)
+				// An error from the reader must be returned as it is, along with
+				// the number of bytes that were read before it.
+				r := io.MultiReader(bytes.NewReader(data[:read]), iotest.ErrReader(io.ErrClosedPipe))
+				n, err := got.ReadFrom(r)
+				if !errors.Is(err, io.ErrClosedPipe) {
+					t.Fatalf("unexpected error after %d bytes: want %v, got %v", read, io.ErrClosedPipe, err)
+				}
+
+				if n != int64(read) {
+					t.Errorf("unexpected number of bytes read: want %d, got %d", read, n)
+				}
+
+				assertSnapshotEqual(t, &prior, &got)
+			}
 		})
 	}
 }
@@ -1344,23 +1632,31 @@ func TestSnapshotWriteTo(t *testing.T) {
 	for _, tc := range snapshotEncodings {
 		t.Run(tc.name, func(t *testing.T) {
 			orig := cloneSnapshot(tc.snapshot)
+			encoded := frame(tc.want)
 
 			// The snapshot is written after whatever the writer already holds.
 			prefix := []byte("prefix")
-			buf := bytes.NewBuffer(bytes.Clone(prefix))
+			w := &recordWriter{}
+			w.Buffer.Write(prefix)
 
-			n, err := tc.snapshot.WriteTo(buf)
+			n, err := tc.snapshot.WriteTo(w)
 			if err != nil {
 				t.Fatalf("could not write snapshot: %v", err)
 			}
 
-			if n != int64(len(tc.want)) {
-				t.Errorf("unexpected number of bytes written: want %d, got %d", len(tc.want), n)
+			if n != int64(len(encoded)) {
+				t.Errorf("unexpected number of bytes written: want %d, got %d", len(encoded), n)
 			}
 
-			// Exactly the encoding must be written, with no padding after it.
-			if want := wire(prefix, tc.want); !bytes.Equal(buf.Bytes(), want) {
-				t.Errorf("unexpected bytes written:\nwant %x\ngot  %x", want, buf.Bytes())
+			// Exactly the frame must be written, with no padding after it.
+			if want := wire(prefix, encoded); !bytes.Equal(w.Bytes(), want) {
+				t.Errorf("unexpected bytes written:\nwant %x\ngot  %x", want, w.Bytes())
+			}
+
+			// The frame is written all at once so that a writer that is shared is
+			// not given part of a snapshot.
+			if w.calls != 1 {
+				t.Errorf("expected the snapshot to be written in a single write, got %d writes", w.calls)
 			}
 
 			// Writing must not modify the snapshot.
@@ -1443,6 +1739,16 @@ var snapshotCodecs = []struct {
 			return err
 		},
 	},
+	{
+		name: "encoder",
+		roundTrip: func(src, dst *Snapshot) error {
+			encoder := lani.NewEncoder(nil)
+			if _, err := src.Encode(encoder); err != nil {
+				return err
+			}
+			return dst.Decode(lani.NewDecoder(encoder.Bytes()))
+		},
+	},
 }
 
 func TestSnapshotRoundTrip(t *testing.T) {
@@ -1453,14 +1759,16 @@ func TestSnapshotRoundTrip(t *testing.T) {
 
 	tests := []testCase{
 		{name: "data with zero bytes", snapshot: Snapshot{Term: 3, Index: 18, Leader: seqLeader, Created: created, Data: []byte{0x00, 0x00, 0x01, 0x00}}},
-		{name: "varint boundary below", snapshot: Snapshot{Term: 127, Index: 127, Leader: seqLeader, Created: time.Unix(0, 127), Data: bytes.Repeat([]byte{0x01}, 127)}},
-		{name: "varint boundary above", snapshot: Snapshot{Term: 128, Index: 128, Leader: seqLeader, Created: time.Unix(0, 128), Data: bytes.Repeat([]byte{0x01}, 128)}},
+		{name: "varint boundary below", snapshot: Snapshot{Term: 127, Index: 127, Leader: seqLeader, Created: time.Unix(0, 63), Data: bytes.Repeat([]byte{0x01}, 127)}},
+		{name: "varint boundary above", snapshot: Snapshot{Term: 128, Index: 128, Leader: seqLeader, Created: time.Unix(0, 64), Data: bytes.Repeat([]byte{0x01}, 128)}},
+		{name: "negative varint boundary below", snapshot: Snapshot{Term: 3, Index: 18, Leader: seqLeader, Created: time.Unix(0, -64), Data: []byte("x")}},
+		{name: "negative varint boundary above", snapshot: Snapshot{Term: 3, Index: 18, Leader: seqLeader, Created: time.Unix(0, -65), Data: []byte("x")}},
 		{name: "max uint32", snapshot: Snapshot{Term: math.MaxUint32, Index: math.MaxUint32, Leader: seqLeader, Created: time.Unix(0, math.MaxUint32), Data: []byte("x")}},
 		{name: "large data", snapshot: Snapshot{Term: 9, Index: 1 << 40, Leader: seqLeader, Created: created, Data: bytes.Repeat([]byte("raft"), 1<<14)}},
+		{name: "data longer than a frame chunk", snapshot: Snapshot{Term: 9, Index: 1 << 40, Leader: seqLeader, Created: created, Data: bytes.Repeat([]byte("raft"), 1<<16)}},
 		{name: "leader from uint64", snapshot: Snapshot{Term: 3, Index: 19, Leader: pid.FromUint64(42), Created: created, Data: []byte("x")}},
 		{name: "timestamp in another time zone", snapshot: Snapshot{Term: 3, Index: 20, Leader: seqLeader, Created: created.In(time.FixedZone("CST", -6*60*60)), Data: []byte("x")}},
 		{name: "timestamp with a monotonic clock reading", snapshot: Snapshot{Term: 3, Index: 21, Leader: seqLeader, Created: time.Now(), Data: []byte("x")}},
-		{name: "earliest timestamp", snapshot: Snapshot{Term: 3, Index: 22, Leader: seqLeader, Created: time.Unix(0, math.MinInt64), Data: []byte("x")}},
 	}
 
 	for _, ec := range snapshotEncodings {
@@ -1490,21 +1798,18 @@ func TestSnapshotRoundTrip(t *testing.T) {
 }
 
 func TestSnapshotRoundTripZeroTime(t *testing.T) {
-	// The zero time is encoded as zero, which is also the nanoseconds of the Unix
-	// epoch: a snapshot that was created at exactly the epoch is encoded the same as
-	// a snapshot without a timestamp, and so both are decoded as the zero time.
+	// The zero time is encoded as zero, whatever its time zone, and zero is decoded
+	// as the zero time: a snapshot without a timestamp is decoded without one.
 	tests := []struct {
 		name    string
 		created time.Time
 	}{
 		{name: "zero time", created: time.Time{}},
 		{name: "zero time in another time zone", created: time.Time{}.In(time.FixedZone("CST", -6*60*60))},
-		{name: "unix epoch", created: epoch},
-		{name: "unix epoch in another time zone", created: epoch.In(time.FixedZone("CST", -6*60*60))},
 	}
 
 	want := Snapshot{Term: 1, Index: 2, Leader: seqLeader, Data: []byte("a")}
-	encoded := wire(seqLeader[:], []byte{0x01, 0x02, 0x00, 0x01, 'a'})
+	encoded := frame([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x00, 0x01, 'a'})
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1540,27 +1845,34 @@ func TestSnapshotRoundTripZeroTime(t *testing.T) {
 
 func FuzzSnapshotUnmarshalBinary(f *testing.F) {
 	for _, tc := range snapshotEncodings {
-		f.Add(tc.want)
+		f.Add(frame(tc.want))
 	}
 
-	for _, tc := range snapshotInvalid {
+	for _, tc := range invalidFrames(wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'})) {
 		f.Add(tc.data)
 	}
 
-	f.Add(wire(maxLeader[:], maxVarint, maxVarint, maxVarint, maxVarint))
+	for _, tc := range snapshotInvalid {
+		f.Add(frame(tc.data))
+	}
+
+	f.Add(frame([]byte{v1}, maxVarint, maxVarint, maxLeader[:], maxVarint, maxVarint))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		orig := bytes.Clone(data)
 
 		// Arbitrary input must return an error rather than panic, and must
 		// never be modified.
-		var snapshot Snapshot
+		snapshot := priorSnapshot()
 		err := snapshot.UnmarshalBinary(data)
 		if !bytes.Equal(data, orig) {
 			t.Fatalf("input was modified by unmarshaling: want %x, got %x", orig, data)
 		}
 
+		// A snapshot is only modified by input that it is decoded from.
 		if err != nil {
+			prior := priorSnapshot()
+			assertSnapshotEqual(t, &prior, &snapshot)
 			return
 		}
 
@@ -1581,21 +1893,22 @@ func FuzzSnapshotUnmarshalBinary(f *testing.F) {
 
 func FuzzSnapshotReadFrom(f *testing.F) {
 	for _, tc := range snapshotEncodings {
-		f.Add(wire(tc.want, []byte{0xff, 0xff}))
+		f.Add(frame(tc.want))
+		f.Add(wire(frame(tc.want), []byte{0xff, 0xff}))
 	}
 
-	for _, tc := range snapshotInvalid {
+	for _, tc := range invalidFrames(wire([]byte{v1, 0x01, 0x02}, seqLeader[:], []byte{0x06, 0x03, 'a', 'b', 'c'})) {
 		f.Add(tc.data)
 	}
 
-	f.Add(wire(maxLeader[:], maxVarint, maxVarint, maxVarint, maxVarint))
+	for _, tc := range snapshotInvalid {
+		f.Add(frame(tc.data))
+	}
+
+	f.Add(frame([]byte{v1}, maxVarint, maxVarint, maxLeader[:], maxVarint, maxVarint))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		// Reading a snapshot from a stream must agree with decoding the same bytes.
-		var want Snapshot
-		wantErr := want.UnmarshalBinary(data)
-
-		var got Snapshot
+		got := priorSnapshot()
 		src := bytes.NewReader(data)
 		n, err := got.ReadFrom(src)
 
@@ -1603,20 +1916,25 @@ func FuzzSnapshotReadFrom(f *testing.F) {
 			t.Fatalf("reported %d bytes read but consumed %d bytes from the reader", n, consumed)
 		}
 
-		if (err == nil) != (wantErr == nil) {
-			t.Fatalf("stream and slice decoding disagree: ReadFrom %v, UnmarshalBinary %v", err, wantErr)
-		}
+		// Reading a snapshot from a stream must agree with decoding the same bytes:
+		// the bytes that were read are exactly the frame that the snapshot is in.
+		var want Snapshot
+		if err == nil {
+			if err := want.UnmarshalBinary(data[:n]); err != nil {
+				t.Fatalf("read a snapshot from %d bytes that could not be unmarshaled: %v", n, err)
+			}
 
-		if err != nil {
+			assertSnapshotEqual(t, &want, &got)
 			return
 		}
 
-		assertSnapshotEqual(t, &want, &got)
-
-		// Every byte that was read must have been necessary: the snapshot cannot be
-		// decoded from the bytes that were read without the last one.
-		if err := want.UnmarshalBinary(data[:n-1]); err == nil {
-			t.Fatalf("read %d bytes but the snapshot is encoded in fewer", n)
+		// A stream that a snapshot cannot be read from is not a marshaled snapshot.
+		if want.UnmarshalBinary(data) == nil {
+			t.Fatalf("unmarshaled a snapshot that could not be read from a stream: %v", err)
 		}
+
+		// A snapshot is only modified by a stream that it is read from.
+		prior := priorSnapshot()
+		assertSnapshotEqual(t, &prior, &got)
 	})
 }

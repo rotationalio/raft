@@ -3,9 +3,6 @@ package raft
 import "errors"
 
 var (
-	// ErrParseHeader is returned when a binary header value cannot be parsed.
-	ErrParseHeader = errors.New("could not parse header value")
-
 	// ErrUnknownEntryType is returned when an unknown entry type is encountered.
 	ErrUnknownEntryType = errors.New("unknown entry type")
 

@@ -1172,6 +1172,110 @@ func TestUnmarshal(t *testing.T) {
 			})
 		}
 	})
+
+	// The data is decoded by a pooled decoder, so the only allocations are those
+	// of the value that is decoded, of which the counters have none.
+	t.Run("does not allocate", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("a sync.Pool drops items at random when the race detector is enabled")
+		}
+
+		want := &counters{id: ulid.Make(), term: 7, index: 1 << 40, live: true}
+		frame, err := Marshal(want)
+		if err != nil {
+			t.Fatalf("could not marshal: %v", err)
+		}
+
+		got := &counters{}
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := Unmarshal(frame, got); err != nil {
+				t.Fatalf("could not unmarshal: %v", err)
+			}
+		})
+
+		if allocs != 0 {
+			t.Errorf("expected no allocations to unmarshal a value, got %v", allocs)
+		}
+
+		if *got != *want {
+			t.Errorf("unexpected counters unmarshaled: want %+v, got %+v", *want, *got)
+		}
+
+		// An error is returned without an allocation too.
+		allocs = testing.AllocsPerRun(100, func() {
+			if err := Unmarshal(frame[:len(frame)-1], got); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("unexpected error: want %v, got %v", io.ErrUnexpectedEOF, err)
+			}
+		})
+
+		if allocs != 0 {
+			t.Errorf("expected no allocations for data that cannot be unmarshaled, got %v", allocs)
+		}
+	})
+
+	// A value that unmarshals another value while it is decoded has its own
+	// decoder, so the rest of it is decoded from where it was before.
+	t.Run("nested", func(t *testing.T) {
+		inner, err := Marshal(&person{id: 7, name: "ab"})
+		if err != nil {
+			t.Fatalf("could not marshal: %v", err)
+		}
+
+		// The outer value is a byte, the frame of a person and a byte.
+		got := &envelope{}
+		if err := Unmarshal(framed(wire([]byte{0x2a}, framed(inner), []byte{0x2b})), got); err != nil {
+			t.Fatalf("could not unmarshal: %v", err)
+		}
+
+		if want := (envelope{first: 0x2a, person: person{id: 7, name: "ab"}, last: 0x2b}); *got != want {
+			t.Errorf("unexpected envelope unmarshaled: want %+v, got %+v", want, *got)
+		}
+	})
+
+	// The decoder is returned to the pool when the value cannot be decoded, and
+	// the values that are unmarshaled after it are not decoded from its data.
+	t.Run("after an error", func(t *testing.T) {
+		for range 16 {
+			if err := Unmarshal(framed(fill(0xff, 8)), rejecting{}); !errors.Is(err, errTestDecode) {
+				t.Fatalf("unexpected error: want %v, got %v", errTestDecode, err)
+			}
+
+			got := &person{}
+			if err := Unmarshal([]byte{0x04, 0x07, 0x02, 'a', 'b'}, got); err != nil {
+				t.Fatalf("could not unmarshal: %v", err)
+			}
+
+			if want := (person{id: 7, name: "ab"}); *got != want {
+				t.Fatalf("unexpected person unmarshaled: want %+v, got %+v", want, *got)
+			}
+		}
+	})
+}
+
+// envelope is a Decodable that unmarshals the person that it holds from a frame
+// between its two bytes, with Unmarshal, while it is being unmarshaled itself.
+type envelope struct {
+	first  byte
+	person person
+	last   byte
+}
+
+func (v *envelope) Decode(d *Decoder) (err error) {
+	if v.first, err = d.DecodeByte(); err != nil {
+		return err
+	}
+
+	var frame []byte
+	if frame, err = d.Decode(); err != nil {
+		return err
+	}
+
+	if err = Unmarshal(frame, &v.person); err != nil {
+		return err
+	}
+
+	v.last, err = d.DecodeByte()
+	return err
 }
 
 // Random mock data structs, whose fields are encoded in a random order, must be
@@ -1882,9 +1986,10 @@ func TestReadFrom(t *testing.T) {
 		}
 	})
 
-	// A value that allocates when it is decoded is read with one allocation
-	// fewer than it is unmarshaled with, which is the decoder of Unmarshal.
-	t.Run("allocates less than unmarshal", func(t *testing.T) {
+	// A value that allocates when it is decoded is read with the allocations
+	// that it is unmarshaled with: the decoders of both are pooled, so only the
+	// value allocates.
+	t.Run("allocates the same as unmarshal", func(t *testing.T) {
 		if raceEnabled {
 			t.Skip("a sync.Pool drops items at random when the race detector is enabled")
 		}
@@ -1909,8 +2014,8 @@ func TestReadFrom(t *testing.T) {
 			}
 		})
 
-		if read >= unmarshal {
-			t.Errorf("expected fewer allocations to read a value than the %v to unmarshal it, got %v", unmarshal, read)
+		if read != unmarshal {
+			t.Errorf("expected the %v allocations that unmarshal a value to read it, got %v", unmarshal, read)
 		}
 	})
 }

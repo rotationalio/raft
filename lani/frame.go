@@ -25,6 +25,7 @@ const (
 
 var (
 	encoders     = sync.Pool{New: func() any { return &Encoder{} }}
+	decoders     = sync.Pool{New: func() any { return &Decoder{} }}
 	frameReaders = sync.Pool{New: func() any { return &frameReader{} }}
 )
 
@@ -77,6 +78,24 @@ func encodeFrame(e *Encoder, v Encodable) (err error) {
 		return ErrSizeMismatch
 	}
 	return nil
+}
+
+//============================================================================
+// Decoding Frames
+//============================================================================
+
+// Returns a decoder from the pool that decodes data from its first byte.
+func getDecoder(data []byte) *Decoder {
+	d := decoders.Get().(*Decoder)
+	d.buf, d.i = data, 0
+	return d
+}
+
+// Returns a decoder to the pool without the data that it decoded, so that the
+// pool does not keep the data of the caller from being collected.
+func putDecoder(d *Decoder) {
+	d.buf, d.i = nil, 0
+	decoders.Put(d)
 }
 
 //============================================================================

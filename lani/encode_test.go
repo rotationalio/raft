@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"go.rtnl.ai/raft/pid"
 	"go.rtnl.ai/ulid"
 )
 
@@ -467,6 +468,30 @@ func TestEncodeULID(t *testing.T) {
 	})
 }
 
+func TestEncodePID(t *testing.T) {
+	var (
+		seqPID = pid.PID{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}
+		maxPID = pid.PID{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+
+		// A PID of a number has it in its first 8 bytes and zeros in its last 8.
+		numPID = pid.PID{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	)
+
+	enc := func(p pid.PID) func(*Encoder) (int, error) {
+		return func(e *Encoder) (int, error) { return e.EncodePID(p) }
+	}
+
+	// A PID is always 16 bytes, including the zero PID, and is written without a
+	// length: the bytes of the PID are not shortened when they end in zeros.
+	runEncodeTests(t, []encodeTest{
+		{name: "zero", encode: enc(pid.PID{}), want: make([]byte, 16)},
+		{name: "none", encode: enc(pid.None), want: make([]byte, 16)},
+		{name: "sequential bytes", encode: enc(seqPID), want: seq(16)},
+		{name: "max", encode: enc(maxPID), want: fill(0xff, 16)},
+		{name: "number", encode: enc(numPID), want: wire([]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, make([]byte, 8))},
+	})
+}
+
 func TestEncodeTime(t *testing.T) {
 	enc := func(ts time.Time) func(*Encoder) (int, error) {
 		return func(e *Encoder) (int, error) { return e.EncodeTime(ts) }
@@ -644,6 +669,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		str     = "héllo, world"
 		strs    = []string{"alpha", "", "gamma"}
 		id      = ulid.ULID{0x01, 0x93, 0x8a, 0x4c, 0x5e, 0x00, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13}
+		node    = pid.PID{0xf8, 0x1d, 0x4f, 0xae, 0x7d, 0xec, 0x41, 0xd0, 0xa7, 0x65, 0x00, 0xa0, 0xc9, 0x1e, 0x6b, 0xf6}
 		ts      = time.Date(2026, 12, 3, 18, 7, 0, 123456789, time.UTC)
 		fixed   = []byte{0xde, 0xad, 0xbe, 0xef}
 		ada     = &person{id: 1 << 40, name: "ada"}
@@ -667,6 +693,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		func() (int, error) { return e.EncodeInt64(math.MinInt64) },
 		func() (int, error) { return e.EncodeFixed(fixed) },
 		func() (int, error) { return e.EncodeULID(id) },
+		func() (int, error) { return e.EncodePID(node) },
 		func() (int, error) { return e.EncodeTime(ts) },
 		func() (int, error) { return e.EncodeTime(time.Time{}) },
 		func() (int, error) { return e.EncodeStruct(ada) },
@@ -740,6 +767,9 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 
 	gotULID, err := d.DecodeULID()
 	check("ulid", err, gotULID == id)
+
+	gotPID, err := d.DecodePID()
+	check("pid", err, gotPID == node)
 
 	gotTime, err := d.DecodeTime()
 	check("time", err, gotTime.Equal(ts))

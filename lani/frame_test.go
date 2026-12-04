@@ -265,6 +265,58 @@ func TestEncodeFrame(t *testing.T) {
 }
 
 //============================================================================
+// Test Decoding Frames
+//============================================================================
+
+func TestPooledDecoder(t *testing.T) {
+	// A decoder from the pool decodes the data that it is taken for from its first
+	// byte, wherever the decoder was when it was returned to the pool, and does
+	// not refer to that data once it is returned.
+	t.Run("reused", func(t *testing.T) {
+		for i := range 16 {
+			data := []byte{byte(i), 0x2a, 0x07}
+
+			d := getDecoder(data)
+			if len(d.buf) != len(data) || &d.buf[0] != &data[0] || d.i != 0 {
+				t.Fatalf("expected a decoder at the start of the data, got %d bytes at index %d", len(d.buf), d.i)
+			}
+
+			// The decoder is returned part of the way through the data.
+			for _, want := range data[:2] {
+				if got, err := d.DecodeByte(); err != nil || got != want {
+					t.Fatalf("unexpected byte decoded: want %#x, got %#x (%v)", want, got, err)
+				}
+			}
+
+			putDecoder(d)
+			if d.buf != nil || d.i != 0 {
+				t.Fatalf("expected the decoder to be cleared, got %d bytes at index %d", len(d.buf), d.i)
+			}
+		}
+	})
+
+	// Decoders that are in use at the same time are not the same decoder, as they
+	// are when a value unmarshals another value while it is decoded.
+	t.Run("in use", func(t *testing.T) {
+		outer, inner := getDecoder([]byte{0x01}), getDecoder([]byte{0x02})
+		defer putDecoder(outer)
+		defer putDecoder(inner)
+
+		if outer == inner {
+			t.Fatal("expected two decoders, got the same decoder twice")
+		}
+
+		if got, err := outer.DecodeByte(); err != nil || got != 0x01 {
+			t.Errorf("unexpected byte decoded by the first decoder: want 0x01, got %#x (%v)", got, err)
+		}
+
+		if got, err := inner.DecodeByte(); err != nil || got != 0x02 {
+			t.Errorf("unexpected byte decoded by the second decoder: want 0x02, got %#x (%v)", got, err)
+		}
+	})
+}
+
+//============================================================================
 // Test Reading Frames
 //============================================================================
 

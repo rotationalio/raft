@@ -3,6 +3,11 @@ package raft
 import "errors"
 
 var (
+	// ErrStopped is returned by the raft node when the message processing loop is
+	// stopped and indicates to the application that it should stop sending messages
+	// to the node.
+	ErrStopped = errors.New("raft is stopped")
+
 	// ErrUnknownEntryType is returned when an unknown entry type is encountered.
 	ErrUnknownEntryType = errors.New("unknown entry type")
 
@@ -23,5 +28,8 @@ var (
 	// be retried after a delay.
 	ErrSnapshotNotReady = errors.New("snapshot is temporarily unavailable")
 
+	// All serialized data structures are versioned to allow for change management; this
+	// error is returned when the encoding version is incorrect and the library cannot
+	// process the data.
 	ErrEncodingVersion = errors.New("incorrect encoding version")
 )

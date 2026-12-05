@@ -1,88 +1,216 @@
 package raft
 
 import (
-	"encoding/binary"
+	"bytes"
 	"fmt"
 	"io"
+	"log/slog"
+
+	"go.rtnl.ai/raft/lani"
 )
+
+type EntryType uint8
 
 const (
-	entryBaseSize = binary.MaxVarintLen64 * 3
+	EntryNormal EntryType = iota
+	EntryConfiguration
+	numEntryTypes
 )
 
-type Entry struct {
-	Term  uint64
-	Index uint64
-	Data  []byte
+// Returns true if the type is one of the entry types that are defined above.
+func (t EntryType) valid() bool {
+	return t < numEntryTypes
 }
 
-func (e *Entry) String() string {
+type Entry struct {
+	Type  EntryType `json:"type"`  // Entry can either be normal - e.g. a command for the state machine - or a quorum configuration change.
+	Term  uint64    `json:"term"`  // Term of the leader that created this entry.
+	Index uint64    `json:"index"` // Index of this entry in the log.
+	Data  []byte    `json:"data"`  // Data of the entry.
+}
+
+func (e Entry) String() string {
+	if e.Type == EntryConfiguration {
+		return fmt.Sprintf("Configuration{Term: %d, Index: %d}", e.Term, e.Index)
+	}
 	return fmt.Sprintf("Entry{Term: %d, Index: %d}", e.Term, e.Index)
 }
 
-func (e *Entry) MarshalBinary() ([]byte, error) {
-	buf := make([]byte, entryBaseSize+len(e.Data))
-	n, err := e.MarshalBinaryTo(buf)
-	if err != nil {
-		return nil, err
+func (e Entry) LogValue() slog.Value {
+	if e.Type == EntryConfiguration {
+		return slog.GroupValue(
+			slog.Bool("configuration", true),
+			slog.Uint64("term", e.Term),
+			slog.Uint64("index", e.Index),
+		)
 	}
-	return buf[:n], nil
+
+	return slog.GroupValue(
+		slog.Uint64("term", e.Term),
+		slog.Uint64("index", e.Index),
+		slog.Uint64("length", uint64(len(e.Data))),
+	)
 }
 
-// MarshalBinaryTo encodes the entry into buf and returns the number of bytes
-// written; bytes in buf after the encoded entry are not modified.
-func (e *Entry) MarshalBinaryTo(buf []byte) (int, error) {
-	if len(buf) < entryBaseSize+len(e.Data) {
-		return 0, io.ErrShortBuffer
-	}
-
-	i := 0
-
-	// Write the term and index as varints
-	i += binary.PutUvarint(buf[i:], e.Term)
-	i += binary.PutUvarint(buf[i:], e.Index)
-
-	// Write the data length as a varint
-	i += binary.PutUvarint(buf[i:], uint64(len(e.Data)))
-
-	// Copy the data after the header
-	i += copy(buf[i:], e.Data)
-
-	return i, nil
+func (e Entry) IsZero() bool {
+	return e.Type == 0 && e.Term == 0 && e.Index == 0 && len(e.Data) == 0
 }
 
-func (e *Entry) UnmarshalBinary(data []byte) error {
-	var i, j, k, l int
+// The number of bytes that every entry is encoded in before its varints and its
+// data: a byte for the version and a byte for the type.
+const entryBaseSize = 2
 
-	// Decode three uint64 varints from the buffer
-	decoded := [3]uint64{}
-	for i = range decoded {
-		if j >= len(data) {
-			return io.ErrUnexpectedEOF
-		}
+// Returns the exact number of bytes that Encode writes for the entry: a byte for the
+// version, a byte for the type, the varints of the term, index, and data length, and
+// the data. It does not include the size of the frame that the entry is marshaled in.
+func (e Entry) Size() int {
+	return entryBaseSize + lani.SizeUvarint(e.Term) + lani.SizeUvarint(e.Index) + lani.SizeUvarint(uint64(len(e.Data))) + len(e.Data)
+}
 
-		k = j + binary.MaxVarintLen64
-		if k > len(data) {
-			k = len(data)
-		}
+// Returns true if and only if the two entries are identical including the type and
+// the data value.
+func (e *Entry) Equal(other *Entry) bool {
+	return e.Type == other.Type && e.Term == other.Term && e.Index == other.Index && bytes.Equal(e.Data, other.Data)
+}
 
-		decoded[i], l = binary.Uvarint(data[j:k])
-		if l <= 0 {
-			return ErrParseVarint
-		}
+// Compares the term and index of the two entries, not the data. Returns -1 if e is
+// earlier in the log than other (e.g. has a lower term or index). Returns 1 if e is
+// later in the log than other. Returns 0 if the entries are identical.
+func (e *Entry) Compare(other *Entry) int {
+	switch {
+	case e.Term < other.Term:
+		return -1
+	case e.Term > other.Term:
+		return 1
+	case e.Index < other.Index:
+		return -1
+	case e.Index > other.Index:
+		return 1
+	default:
+		return 0
+	}
+}
 
-		j += l
+func (e Entry) Clone() *Entry {
+	return &Entry{
+		Type:  e.Type,
+		Term:  e.Term,
+		Index: e.Index,
+		Data:  bytes.Clone(e.Data),
+	}
+}
+
+func (e *Entry) Encode(encoder *lani.Encoder) (n int, err error) {
+	// An entry of an unknown type cannot be decoded, so it must not be encoded.
+	if !e.Type.valid() {
+		return 0, ErrUnknownEntryType
 	}
 
-	// The data length is untrusted, so check it against the input before allocating
-	if decoded[2] > uint64(len(data)-j) {
-		return io.ErrUnexpectedEOF
+	var m int
+	if m, err = encoder.EncodeUint8(version); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	if m, err = encoder.EncodeUint8(byte(e.Type)); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	if m, err = encoder.EncodeUint64(e.Term); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	if m, err = encoder.EncodeUint64(e.Index); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	if m, err = encoder.Encode(e.Data); err != nil {
+		return n + m, err
+	}
+	n += m
+
+	return n, nil
+}
+
+func (e *Entry) Decode(decoder *lani.Decoder) (err error) {
+	if err = checkVersion(decoder); err != nil {
+		return err
 	}
 
-	e.Term = decoded[0]
-	e.Index = decoded[1]
-	e.Data = make([]byte, decoded[2])
-	copy(e.Data, data[j:j+int(decoded[2])])
+	var etype uint8
+	if etype, err = decoder.DecodeUint8(); err != nil {
+		return err
+	}
 
+	// Make a copy of the entry to avoid modifying the original entry on error.
+	f := Entry{}
+
+	f.Type = EntryType(etype)
+	if !f.Type.valid() {
+		return ErrUnknownEntryType
+	}
+
+	if f.Term, err = decoder.DecodeUint64(); err != nil {
+		return err
+	}
+
+	if f.Index, err = decoder.DecodeUint64(); err != nil {
+		return err
+	}
+
+	if f.Data, err = decoder.Decode(); err != nil {
+		return err
+	}
+
+	*e = f
 	return nil
+}
+
+func (e *Entry) MarshalBinary() ([]byte, error) {
+	return lani.Marshal(e)
+}
+
+func (e *Entry) AppendBinary(buf []byte) (_ []byte, err error) {
+	return lani.Append(buf, e)
+}
+
+// UnmarshalBinary decodes an entry from data, which must be exactly the bytes of one
+// marshaled entry: lani.ErrTrailingData is returned if any bytes follow it. The entry
+// is only modified if it is decoded.
+func (e *Entry) UnmarshalBinary(data []byte) error {
+	// Bytes that remain in the frame are only found after the entry is decoded
+	// from it, so the entry is restored if what was decoded has to be rejected.
+	prior := *e
+	if err := lani.Unmarshal(data, e); err != nil {
+		*e = prior
+		return err
+	}
+	return nil
+}
+
+// ReadFrom decodes a single entry from r and returns the number of bytes read.
+//
+// Exactly the bytes of the entry are read and no more, so r is left at the start of
+// whatever follows the entry and does not have to be buffered. If r is at EOF before
+// any bytes are read, io.EOF is returned; if r ends part way through the entry,
+// io.ErrUnexpectedEOF is returned. The entry is only modified if it is decoded.
+func (e *Entry) ReadFrom(r io.Reader) (n int64, err error) {
+	// Bytes that remain in the frame are only found after the entry is decoded
+	// from it, so the entry is restored if what was decoded has to be rejected.
+	prior := *e
+	if n, err = lani.ReadFrom(r, e); err != nil {
+		*e = prior
+		return n, err
+	}
+	return n, nil
+}
+
+// WriteTo encodes the entry and writes it to w, returning the number of bytes written.
+// If w returns an error, it is returned along with the number of bytes that were
+// written before it.
+func (e *Entry) WriteTo(w io.Writer) (_ int64, err error) {
+	return lani.WriteTo(w, e)
 }

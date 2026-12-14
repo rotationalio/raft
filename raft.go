@@ -45,14 +45,14 @@ func New(config Config) (Raft, error) {
 // single buffered channel and handled one at a time to provide concurrency safety.
 type Node struct {
 	sync.RWMutex
-	config       Config
-	msgs         chan *Message
-	shutdown     chan struct{}
-	dispatcher   Dispatcher
-	heartbeat    Ticker
-	election     Ticker
-	storage      Storage
-	stateMachine StateMachine
+	// config       Config
+	// msgs         chan *Message
+	// shutdown     chan struct{}
+	// dispatcher   Dispatcher
+	// heartbeat    Ticker
+	// election     Ticker
+	// storage      Storage
+	// stateMachine StateMachine
 }
 
 func (n *Node) Configure(config Config) error {

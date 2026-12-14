@@ -33,3 +33,11 @@ var (
 	// process the data.
 	ErrEncodingVersion = errors.New("incorrect encoding version")
 )
+
+// Configuration errors
+var (
+	ErrIDRequired           = errors.New("non-zero ID is required")
+	ErrDispatcherRequired   = errors.New("Dispatcher is required")
+	ErrStorageRequired      = errors.New("Storage is required")
+	ErrStateMachineRequired = errors.New("StateMachine is required")
+)

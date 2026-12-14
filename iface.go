@@ -143,7 +143,8 @@ type StateMachine interface {
 // Raft instance that some time based event has occurred, namely heartbeat timeouts and
 // election timeouts.
 type Ticker interface {
-	// Start the ticker and call the tick function at each tick.
+	// Start the ticker and call the tick function at each tick. It is the tickers
+	// responsibility to set the tick rate and include any jitter or randomization.
 	// NOTE: tick never blocks and is safe from any concurrent calls. If a tick call
 	// would be blocked by its queue the tick itself will be dropped.
 	Start(tick func()) error
@@ -172,4 +173,17 @@ type Receiver interface {
 	//
 	// Recv must not be called synchronously from inside Send to prevent deadlocks.
 	Recv(ctx context.Context, message *Message) error
+}
+
+// Proposer is an interface that the raft Node implements to allow external components
+// to propose commands for new log entries to be committed by the quorum.
+type Proposer interface {
+	// Propose a new entry for the distributed log. The proposed entry will be committed
+	// by the quorum and applied to the state machine. The entry will belong to the
+	// raft system if no error is returned and the caller should not modify the slice.
+	// The context is used only for the duration of the Propose call, when the entry
+	// is enqueued for commit, the Propose command is not synchronous and commits are
+	// detected when Raft applies the entry to the state machine. Any state that the
+	// application needs to track the entry should be stored in the data.
+	Propose(ctx context.Context, entry []byte) error
 }

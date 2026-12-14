@@ -14,13 +14,8 @@ type EntryType uint8
 const (
 	EntryNormal EntryType = iota
 	EntryConfiguration
-	numEntryTypes
+	entryTypeTerminator
 )
-
-// Returns true if the type is one of the entry types that are defined above.
-func (t EntryType) valid() bool {
-	return t < numEntryTypes
-}
 
 type Entry struct {
 	Type  EntryType `json:"type"`  // Entry can either be normal - e.g. a command for the state machine - or a quorum configuration change.
@@ -102,7 +97,7 @@ func (e Entry) Clone() *Entry {
 
 func (e *Entry) Encode(encoder *lani.Encoder) (n int, err error) {
 	// An entry of an unknown type cannot be decoded, so it must not be encoded.
-	if !e.Type.valid() {
+	if !e.Type.Valid() {
 		return 0, ErrUnknownEntryType
 	}
 
@@ -149,7 +144,7 @@ func (e *Entry) Decode(decoder *lani.Decoder) (err error) {
 	f := Entry{}
 
 	f.Type = EntryType(etype)
-	if !f.Type.valid() {
+	if !f.Type.Valid() {
 		return ErrUnknownEntryType
 	}
 
@@ -213,4 +208,20 @@ func (e *Entry) ReadFrom(r io.Reader) (n int64, err error) {
 // written before it.
 func (e *Entry) WriteTo(w io.Writer) (_ int64, err error) {
 	return lani.WriteTo(w, e)
+}
+
+var entryTypeStrings = [...]string{
+	"Normal", "Configuration",
+}
+
+// Returns true if the type is one of the entry types that are defined above.
+func (t EntryType) Valid() bool {
+	return t < entryTypeTerminator
+}
+
+func (t EntryType) String() string {
+	if t >= entryTypeTerminator {
+		return "Unknown"
+	}
+	return entryTypeStrings[t]
 }

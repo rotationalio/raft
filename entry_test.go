@@ -1004,7 +1004,7 @@ func TestEntryEncode(t *testing.T) {
 func TestEntryEncodeUnknownType(t *testing.T) {
 	// An entry of a type that is not defined cannot be decoded, so every encoder
 	// must refuse it without writing any of it.
-	types := []EntryType{numEntryTypes, 0x80, priorType, 0xff}
+	types := []EntryType{entryTypeTerminator, 0x80, priorType, 0xff}
 
 	for _, etype := range types {
 		t.Run(fmt.Sprintf("type %#02x", uint8(etype)), func(t *testing.T) {

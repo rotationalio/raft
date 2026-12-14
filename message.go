@@ -91,7 +91,7 @@ func (m Message) Size() int {
 // Message Type Strings
 //============================================================================
 
-var messageTypeStrings = [11]string{
+var messageTypeStrings = [...]string{
 	"Unknown", "ElectionTimeout", "HeartbeatTimeout", "Propose",
 	"VoteRequest", "VoteReply", "AppendRequest", "AppendReply",
 	"Unreachable", "SnapshotRequest", "SnapshotReply",
@@ -99,7 +99,7 @@ var messageTypeStrings = [11]string{
 
 func (m MessageType) String() string {
 	if m >= msgTypeTerminator {
-		return messageTypeStrings[0]
+		return "Unknown"
 	}
 	return messageTypeStrings[m]
 }
